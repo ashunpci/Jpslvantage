@@ -104,6 +104,16 @@ export function AiSettingsView({
     phones?: string[];
   } | null>(null);
 
+  // GitHub push state
+  const [gitTokenInput, setGitTokenInput] = useState('');
+  const [gitRepoUrlInput, setGitRepoUrlInput] = useState('https://github.com/ashunpci/Jpslvantage.git');
+  const [gitPushing, setGitPushing] = useState(false);
+  const [gitPushResult, setGitPushResult] = useState<{
+    ok: boolean;
+    message: string;
+    output?: string;
+  } | null>(null);
+
   void badgeTick;
   const geminiBadge = getMaskedKeyBadge('gemini');
   const claudeBadge = getMaskedKeyBadge('claude');
@@ -725,6 +735,94 @@ export function AiSettingsView({
           >
             <div className="font-mono text-[#5C6470]">Model: {orResponse.modelUsed}</div>
             <div className="whitespace-pre-wrap">{orResponse.content}</div>
+          </div>
+        )}
+      </div>
+
+      {/* 05. GitHub Repository Push */}
+      <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-[#1A1A1A]">05. Push Code to GitHub</h2>
+          <p className="text-xs text-[#5C6470]">
+            Enter your GitHub Personal Access Token (PAT) and repository URL to push the latest codebase directly to GitHub.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <input
+            type="url"
+            value={gitRepoUrlInput}
+            onChange={(e) => setGitRepoUrlInput(e.target.value)}
+            placeholder="https://github.com/ashunpci/Jpslvantage.git"
+            className="px-3 py-2 text-sm font-mono border border-[#E5E7EB] rounded-md"
+          />
+          <input
+            type="password"
+            autoComplete="off"
+            value={gitTokenInput}
+            onChange={(e) => {
+              setGitTokenInput(e.target.value);
+              setGitPushResult(null);
+            }}
+            placeholder="GitHub Personal Access Token (ghp_...)"
+            className="px-3 py-2 text-sm font-mono border border-[#E5E7EB] rounded-md"
+          />
+        </div>
+
+        <button
+          type="button"
+          disabled={gitPushing || !gitTokenInput.trim()}
+          onClick={async () => {
+            setGitPushing(true);
+            setGitPushResult(null);
+            try {
+              const res = await apiFetchJson<{
+                ok: boolean;
+                message: string;
+                output?: string;
+              }>('/api/git/push', {
+                method: 'POST',
+                body: {
+                  token: gitTokenInput.trim(),
+                  repoUrl: gitRepoUrlInput.trim() || 'https://github.com/ashunpci/Jpslvantage.git',
+                },
+              });
+              setGitPushResult({
+                ok: res.ok,
+                message: res.message,
+                output: res.output,
+              });
+              if (res.ok) {
+                setGitTokenInput('');
+              }
+            } catch (err) {
+              setGitPushResult({
+                ok: false,
+                message: err instanceof Error ? err.message : String(err),
+              });
+            } finally {
+              setGitPushing(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50"
+        >
+          {gitPushing ? 'Pushing to GitHub...' : 'Push to GitHub'}
+        </button>
+
+        {gitPushResult && (
+          <div
+            className={`p-3.5 rounded-md border text-xs space-y-1 ${
+              gitPushResult.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            <div className="font-semibold">{gitPushResult.message}</div>
+            {gitPushResult.output && (
+              <pre className="font-mono text-[11px] bg-white/60 p-2 rounded border border-black/10 overflow-x-auto">
+                {gitPushResult.output}
+              </pre>
+            )}
           </div>
         )}
       </div>

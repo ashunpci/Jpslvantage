@@ -2,6 +2,7 @@ import 'dotenv/config';
 import ExcelJS from 'exceljs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
+import child_process from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUILTIN_DISCOVERY_SOURCES } from './src/shared/catalog.ts';
@@ -113,6 +114,52 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         message: redactSecret(err instanceof Error ? err.message : String(err), [apiKey]),
+      });
+    }
+  });
+
+  app.post('/api/git/push', async (req: Request, res: Response) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const repoUrl =
+      typeof req.body?.repoUrl === 'string' && req.body.repoUrl.trim()
+        ? req.body.repoUrl.trim()
+        : 'https://github.com/ashunpci/Jpslvantage.git';
+
+    if (!token) {
+      res.status(400).json({ ok: false, message: 'Please enter a valid GitHub Personal Access Token.' });
+      return;
+    }
+
+    try {
+      let authenticatedUrl = repoUrl;
+      if (repoUrl.startsWith('https://')) {
+        authenticatedUrl = repoUrl.replace('https://', `https://${token}@`);
+      }
+
+      const cwd = path.resolve(__dirname);
+      const run = (cmd: string) => {
+        try {
+          return child_process.execSync(cmd, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (e: any) {
+          throw new Error(e.stderr || e.message || String(e));
+        }
+      };
+
+      run('git config user.email "developer@ai.studio"');
+      run('git config user.name "AI Studio Developer"');
+      run('git config --global --add safe.directory /app/applet');
+      run('git remote remove origin || true');
+      run(`git remote add origin "${authenticatedUrl}"`);
+      run('git branch -M main');
+      run('git add .');
+      run('git commit -m "Update repository from Jio Vantage AI Studio applet" || true');
+      const output = run('git push -u origin main');
+
+      res.json({ ok: true, message: 'Successfully pushed to GitHub!', output: output.slice(0, 400) });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: redactSecret(err instanceof Error ? err.message : String(err), [token]),
       });
     }
   });
