@@ -1,0 +1,6 @@
+{
+  "name": "JPSL Discovery Engine",
+  "description": "Multi-Scope Harvesting Operations Portal for automated discovery, forensic web crawling, configurable rule-gate qualification, statutory enrichment, and audit reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1110 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function userEmailLower() {
+      return request.auth != null && request.auth.token.email is string
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isValidEmailId(emailId) {
+      return emailId is string &&
+        emailId.size() >= 5 &&
+        emailId.size() <= 200 &&
+        emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn() && (
+        userEmailLower() == 'adashutosh@gmail.com' ||
+        userEmailLower() == 'ashutosh.dubey@jfs.in'
+      );
+    }
+
+    function hasGrantDoc() {
+      return isSignedIn() &&
+        isValidEmailId(userEmailLower()) &&
+        exists(/databases/$(database)/documents/accessGrants/$(userEmailLower()));
+    }
+
+    function userGrant() {
+      return get(/databases/$(database)/documents/accessGrants/$(userEmailLower())).data;
+    }
+
+    function hasActiveGrant() {
+      return hasGrantDoc() && userGrant().isActive == true;
+    }
+
+    function isGlobalAdmin() {
+      return isBootstrapAdmin() || (
+        isSignedIn() && (
+          (hasGrantDoc() && isGlobalAdminGrant(userGrant())) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
+      );
+    }
+
+    function isGlobalAdminGrant(g) {
+      return g.isActive == true && g.role == 'admin' && g.allScopes == true;
+    }
+
+    function isAdmin() {
+      return isGlobalAdmin();
+    }
+
+    function grantAllowsScope(g, scopeId) {
+      return (g.role == 'admin' && g.allScopes == true) ||
+        (g.allowedScopeIds is list && scopeId in g.allowedScopeIds);
+    }
+
+    function isScopeAdminGrant(g, scopeId) {
+      return g.isActive == true && g.role == 'admin' && grantAllowsScope(g, scopeId);
+    }
+
+    function canViewScopeGrant(g, scopeId) {
+      return g.isActive == true &&
+        (g.role == 'admin' || g.canView == true) &&
+        grantAllowsScope(g, scopeId);
+    }
+
+    function canRunScopeGrant(g, scopeId) {
+      return g.isActive == true &&
+        (g.role == 'admin' || g.canRun == true) &&
+        grantAllowsScope(g, scopeId);
+    }
+
+    function isScopeOwner(scopeId) {
+      return isSignedIn() &&
+        isValidId(scopeId) &&
+        exists(/databases/$(database)/documents/harvestScopes/$(scopeId)) &&
+        get(/databases/$(database)/documents/harvestScopes/$(scopeId)).data.ownerId == request.auth.uid;
+    }
+
+    function isScopeAdmin(scopeId) {
+      return isBootstrapAdmin() || (
+        isSignedIn() && (
+          (hasGrantDoc() && isScopeAdminGrant(userGrant(), scopeId)) ||
+          (hasActiveGrant() && isScopeOwner(scopeId)) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
+      );
+    }
+
+    function canViewScope(scopeId) {
+      return isBootstrapAdmin() || (
+        isSignedIn() && (
+          (hasGrantDoc() && canViewScopeGrant(userGrant(), scopeId)) ||
+          (hasActiveGrant() && isScopeOwner(scopeId)) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
+      );
+    }
+
+    function canViewMcpScopeGrant(g, scopeId) {
+      return g.isActive == true &&
+        (g.role == 'admin' || g.canView == true) &&
+        ((g.role == 'admin' && g.allScopes == true) || scopeId == 'ALL' || (g.allowedScopeIds is list && scopeId in g.allowedScopeIds));
+    }
+
+    function canViewMcpScope(scopeId) {
+      return isBootstrapAdmin() || (
+        isSignedIn() && (
+          (hasGrantDoc() && canViewMcpScopeGrant(userGrant(), scopeId)) ||
+          (hasActiveGrant() && scopeId != 'ALL' && isScopeOwner(scopeId)) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
+      );
+    }
+
+    function canRunScope(scopeId) {
+      return isBootstrapAdmin() || (
+        isSignedIn() && (
+          (hasGrantDoc() && canRunScopeGrant(userGrant(), scopeId)) ||
+          (hasActiveGrant() && isScopeOwner(scopeId)) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isMaxStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isStrList(val, maxItems) {
+      return val is list && val.size() <= maxItems && (val.size() == 0 || val[0] is string);
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && (request.auth.uid == ownerId || isGlobalAdmin());
+    }
+
+    function canAdminLeadData(leadData) {
+      return leadData.ownerId == request.auth.uid || isScopeAdmin(leadData.scopeId);
+    }
+
+    function canViewLeadData(leadData) {
+      return leadData.ownerId == request.auth.uid || canViewScope(leadData.scopeId);
+    }
+
+    function canRunLeadData(leadData) {
+      return leadData.ownerId == request.auth.uid || canRunScope(leadData.scopeId);
+    }
+
+    function canAdminLead(leadId) {
+      return exists(/databases/$(database)/documents/leads/$(leadId)) &&
+        canAdminLeadData(get(/databases/$(database)/documents/leads/$(leadId)).data);
+    }
+
+    function canViewLead(leadId) {
+      return exists(/databases/$(database)/documents/leads/$(leadId)) &&
+        canViewLeadData(get(/databases/$(database)/documents/leads/$(leadId)).data);
+    }
+
+    function canRunLead(leadId) {
+      return exists(/databases/$(database)/documents/leads/$(leadId)) &&
+        canRunLeadData(get(/databases/$(database)/documents/leads/$(leadId)).data);
+    }
+
+    function canAdminRunData(runData) {
+      return runData.ownerId == request.auth.uid || isScopeAdmin(runData.scopeId);
+    }
+
+    function canViewRunData(runData) {
+      return runData.ownerId == request.auth.uid || canViewScope(runData.scopeId);
+    }
+
+    function canRunPipelineData(runData) {
+      return runData.ownerId == request.auth.uid || canRunScope(runData.scopeId);
+    }
+
+    function canAdminRun(runId) {
+      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) &&
+        canAdminRunData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data);
+    }
+
+    function canViewRun(runId) {
+      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) &&
+        canViewRunData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data);
+    }
+
+    function canRunPipeline(runId) {
+      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) &&
+        canRunPipelineData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data);
+    }
+
+    // --- Entity Validation Blueprints (Pillar 2) ---
+    function isValidAccessGrant(data) {
+      return data.keys().hasAll([
+        'grantId', 'email', 'displayName', 'role', 'isActive', 'allScopes',
+        'allowedScopeIds', 'canView', 'canRun', 'canDownload',
+        'grantedByEmail', 'grantedByUid', 'notes', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'grantId', 'email', 'displayName', 'role', 'userType', 'allowedUserTypes', 'isActive', 'allScopes',
+        'allowedScopeIds', 'canView', 'canRun', 'canDownload',
+        'grantedByEmail', 'grantedByUid', 'notes', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidEmailId(data.grantId) &&
+      isValidEmailId(data.email) &&
+      data.email == data.grantId &&
+      isStr(data.displayName, 0, 120) &&
+      data.role in ['viewer', 'operator', 'admin'] &&
+      (!('userType' in data) || data.userType in ['business', 'tech', 'super_admin']) &&
+      (!('userType' in data) || data.userType != 'super_admin' || (data.role == 'admin' && data.allScopes == true)) &&
+      (!('allowedUserTypes' in data) || (
+        isStrList(data.allowedUserTypes, 3) &&
+        data.allowedUserTypes.size() >= 1 &&
+        (!('super_admin' in data.allowedUserTypes) || (data.role == 'admin' && data.allScopes == true))
+      )) &&
+      data.isActive is bool &&
+      data.allScopes is bool &&
+      (data.allScopes == false || data.role == 'admin') &&
+      isStrList(data.allowedScopeIds, 50) &&
+      data.canView is bool &&
+      data.canRun is bool &&
+      data.canDownload is bool &&
+      isStr(data.grantedByEmail, 1, 200) &&
+      isStr(data.grantedByUid, 1, 128) &&
+      isStr(data.notes, 0, 500) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidHarvestScope(data) {
+      return data.keys().hasAll([
+        'scopeId', 'ownerId', 'name', 'description', 'targetDomain', 'entityLabel',
+        'templateKey', 'status', 'defaultPurposeCode', 'evaluatorPromptContext',
+        'enabledSources', 'aiMode', 'maxLeadsPerRun', 'concurrency',
+        'autoEnrichTier1And2', 'enableSearchGrounding', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'scopeId', 'ownerId', 'name', 'description', 'targetDomain', 'entityLabel',
+        'templateKey', 'status', 'defaultPurposeCode', 'evaluatorPromptContext',
+        'enabledSources', 'aiMode', 'maxLeadsPerRun', 'concurrency',
+        'autoEnrichTier1And2', 'enableSearchGrounding', 'dailyEmailTarget',
+        'targetAudiences', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.scopeId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isStr(data.name, 1, 160) &&
+      isStr(data.description, 0, 1000) &&
+      isStr(data.targetDomain, 1, 240) &&
+      isStr(data.entityLabel, 1, 80) &&
+      data.templateKey in ['jpsl_crossborder', 'b2b_saas_partners', 'vendor_compliance', 'custom'] &&
+      data.status in ['active', 'paused', 'archived'] &&
+      isStr(data.defaultPurposeCode, 0, 40) &&
+      isStr(data.evaluatorPromptContext, 0, 4000) &&
+      isStrList(data.enabledSources, 50) &&
+      data.aiMode in ['lite_hybrid', 'lite_full', 'hydrogen_deep'] &&
+      data.maxLeadsPerRun is int && data.maxLeadsPerRun >= 1 && data.maxLeadsPerRun <= 500 &&
+      data.concurrency is int && data.concurrency >= 1 && data.concurrency <= 5 &&
+      data.autoEnrichTier1And2 is bool &&
+      data.enableSearchGrounding is bool &&
+      (!('dailyEmailTarget' in data) || (data.dailyEmailTarget is int && data.dailyEmailTarget >= 1 && data.dailyEmailTarget <= 5000)) &&
+      (!('targetAudiences' in data) || isStrList(data.targetAudiences, 20)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidLeadMaster(data) {
+      return data.keys().hasAll([
+        'leadId', 'ownerId', 'scopeId', 'lastRunId', 'domain', 'companyName',
+        'city', 'country', 'pipelineStatus', 'qualificationTier', 'icpSegment',
+        'isExcluded', 'isQualified', 'triggeredExclusions', 'matchedSignalsCount',
+        'discoverySourceCount', 'crawlPagesCount', 'contactsCount', 'mxValid',
+        'estimatedTicketUsd', 'estimatedHeadcount', 'annualSavingsUsd', 'annualSavingsInr',
+        'purposeCode', 'legalName', 'cin', 'summary', 'usedFallback', 'activeProvider',
+        'activeModel', 'modelNotice', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'leadId', 'ownerId', 'scopeId', 'lastRunId', 'domain', 'companyName',
+        'city', 'country', 'pipelineStatus', 'qualificationTier', 'icpSegment',
+        'isExcluded', 'isQualified', 'triggeredExclusions', 'matchedSignalsCount',
+        'discoverySourceCount', 'crawlPagesCount', 'contactsCount', 'mxValid',
+        'estimatedTicketUsd', 'estimatedHeadcount', 'annualSavingsUsd', 'annualSavingsInr',
+        'purposeCode', 'legalName', 'cin', 'entityType', 'llpin', 'gstin', 'pan',
+        'companyStatus', 'mcaConfidence', 'statusFlagged', 'primaryEmail', 'primaryPhone',
+        'annualTurnover', 'forumSourcesCount', 'summary', 'usedFallback', 'activeProvider',
+        'activeModel', 'modelNotice', 'lifecycleStage', 'lifecycleNotes', 'crmExternalUrl',
+        'lastMcpSyncAt', 'mcpEnrichedCount', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.leadId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.scopeId) &&
+      isStr(data.domain, 1, 255) &&
+      isStr(data.companyName, 1, 240) &&
+      data.pipelineStatus in ['DISCOVERED', 'CRAWLED', 'AUDITED', 'ENRICHED', 'FAILED'] &&
+      data.qualificationTier in ['PENDING', 'TIER_1_CLEAN', 'TIER_2_OVERCAP', 'TIER_3_REVIEW', 'TIER_4_FAIL'] &&
+      data.isExcluded is bool &&
+      data.isQualified is bool &&
+      data.mxValid is bool &&
+      data.usedFallback is bool &&
+      data.triggeredExclusions is list && data.triggeredExclusions.size() <= 30 &&
+      data.matchedSignalsCount is int && data.matchedSignalsCount >= 0 &&
+      data.discoverySourceCount is int && data.discoverySourceCount >= 0 &&
+      data.crawlPagesCount is int && data.crawlPagesCount >= 0 &&
+      data.contactsCount is int && data.contactsCount >= 0 &&
+      data.estimatedTicketUsd is number && data.estimatedTicketUsd >= 0 &&
+      data.estimatedHeadcount is int && data.estimatedHeadcount >= 0 &&
+      data.annualSavingsUsd is number && data.annualSavingsUsd >= 0 &&
+      data.annualSavingsInr is number && data.annualSavingsInr >= 0 &&
+      isMaxStr(data.summary, 1500) &&
+      (!('lifecycleStage' in data) || data.lifecycleStage in ['NEW', 'ENRICHING', 'QUALIFIED', 'OUTREACH', 'ENGAGED', 'PROPOSAL', 'WON', 'NURTURE', 'DISQUALIFIED']) &&
+      (!('lifecycleNotes' in data) || isMaxStr(data.lifecycleNotes, 1500)) &&
+      (!('crmExternalUrl' in data) || isMaxStr(data.crmExternalUrl, 600)) &&
+      (!('lastMcpSyncAt' in data) || isMaxStr(data.lastMcpSyncAt, 60)) &&
+      (!('mcpEnrichedCount' in data) || (data.mcpEnrichedCount is int && data.mcpEnrichedCount >= 0 && data.mcpEnrichedCount <= 10000)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidDiscoverySource(data) {
+      return data.keys().hasAll([
+        'sourceRecordId', 'ownerId', 'leadId', 'sourceId', 'sourceName',
+        'sourceCategory', 'sourceUrl', 'rawCardPayload', 'discoveredAt', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'sourceRecordId', 'ownerId', 'leadId', 'sourceId', 'sourceName',
+        'sourceCategory', 'sourceUrl', 'rawCardPayload', 'discoveredAt', 'createdAt'
+      ]) &&
+      isValidId(data.sourceRecordId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.leadId) &&
+      isStr(data.sourceId, 1, 128) &&
+      isStr(data.sourceName, 1, 200) &&
+      isStr(data.sourceCategory, 0, 80) &&
+      isStr(data.sourceUrl, 0, 1000) &&
+      isStr(data.rawCardPayload, 0, 4000) &&
+      data.discoveredAt is timestamp &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidCrawlEvidence(data) {
+      return data.keys().hasAll([
+        'evidenceId', 'ownerId', 'leadId', 'url', 'subpath', 'httpStatus',
+        'sha256Hash', 'pageTitle', 'extractedTextClean', 'emails', 'phones',
+        'currencies', 'techStack', 'legalMentions', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'evidenceId', 'ownerId', 'leadId', 'url', 'subpath', 'httpStatus',
+        'sha256Hash', 'pageTitle', 'extractedTextClean', 'emails', 'phones',
+        'currencies', 'techStack', 'legalMentions', 'createdAt'
+      ]) &&
+      isValidId(data.evidenceId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.leadId) &&
+      isStr(data.url, 0, 1000) &&
+      isStr(data.subpath, 0, 200) &&
+      data.httpStatus is int && data.httpStatus >= 0 && data.httpStatus <= 999 &&
+      isStr(data.sha256Hash, 0, 128) &&
+      isStr(data.pageTitle, 0, 300) &&
+      isStr(data.extractedTextClean, 0, 25000) &&
+      isStrList(data.emails, 40) &&
+      isStrList(data.phones, 40) &&
+      isStrList(data.currencies, 20) &&
+      isStrList(data.techStack, 40) &&
+      isStrList(data.legalMentions, 40) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidGateAudit(data) {
+      return data.keys().hasAll([
+        'auditId', 'ownerId', 'leadId', 'scopeId', 'runId', 'qualificationTier',
+        'icpSegment', 'isExcluded', 'isQualified', 'g1Pass', 'g2Pass', 'g3Pass',
+        'g4Pass', 'g5Pass', 'g6Pass', 'g7Pass', 'triggeredExclusions', 'matchedSignals',
+        'citations', 'rationale', 'evaluationLayer', 'estimatedTicketUsd', 'estimatedHeadcount',
+        'usedFallback', 'primaryModel', 'activeProvider', 'activeModel', 'modelNotice', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'auditId', 'ownerId', 'leadId', 'scopeId', 'runId', 'qualificationTier',
+        'icpSegment', 'isExcluded', 'isQualified', 'g1Pass', 'g2Pass', 'g3Pass',
+        'g4Pass', 'g5Pass', 'g6Pass', 'g7Pass', 'triggeredExclusions', 'matchedSignals',
+        'citations', 'rationale', 'evaluationLayer', 'estimatedTicketUsd', 'estimatedHeadcount',
+        'usedFallback', 'primaryModel', 'activeProvider', 'activeModel', 'modelNotice', 'createdAt'
+      ]) &&
+      isValidId(data.auditId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.leadId) &&
+      isValidId(data.scopeId) &&
+      isStr(data.runId, 0, 128) &&
+      data.qualificationTier in ['TIER_1_CLEAN', 'TIER_2_OVERCAP', 'TIER_3_REVIEW', 'TIER_4_FAIL'] &&
+      isStr(data.icpSegment, 0, 80) &&
+      data.isExcluded is bool &&
+      data.isQualified is bool &&
+      data.g1Pass is bool && data.g2Pass is bool && data.g3Pass is bool &&
+      data.g4Pass is bool && data.g5Pass is bool && data.g6Pass is bool && data.g7Pass is bool &&
+      isStrList(data.triggeredExclusions, 30) &&
+      isStrList(data.matchedSignals, 30) &&
+      isStrList(data.citations, 30) &&
+      isStr(data.rationale, 0, 2000) &&
+      data.evaluationLayer in ['deterministic_prescreen', 'ai_structured_audit'] &&
+      data.estimatedTicketUsd is number && data.estimatedTicketUsd >= 0 &&
+      data.estimatedHeadcount is int && data.estimatedHeadcount >= 0 &&
+      data.usedFallback is bool &&
+      isStr(data.primaryModel, 0, 120) &&
+      isStr(data.activeProvider, 0, 40) &&
+      isStr(data.activeModel, 0, 120) &&
+      isStr(data.modelNotice, 0, 500) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidEnrichment(data) {
+      return data.keys().hasAll([
+        'enrichmentId', 'ownerId', 'leadId', 'legalName', 'cin', 'rocState',
+        'incorporationDate', 'paidUpCapital', 'companyStatus', 'purposeCode',
+        'invoiceCountPerMonth', 'avgInvoiceUsd', 'monthlyVolumeUsd',
+        'legacyBankMonthlyCostUsd', 'jpslMonthlyCostUsd', 'annualSavingsUsd',
+        'annualSavingsInr', 'pitchSummary', 'sourceUrls', 'usedFallback',
+        'activeModel', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'enrichmentId', 'ownerId', 'leadId', 'legalName', 'cin', 'entityType',
+        'llpin', 'gstin', 'pan', 'rocState', 'incorporationDate', 'paidUpCapital',
+        'companyStatus', 'companyClass', 'authorisedCapitalInr', 'paidUpCapitalInr',
+        'registeredAddress', 'state', 'nicCode', 'industry', 'mcaEmail',
+        'mcaConfidence', 'statusFlagged', 'legalNameSourceUrl', 'cinSourceUrl',
+        'mcaNotes', 'mcaReportJson', 'annualTurnover', 'turnoverSource',
+        'companyEmails', 'companyPhones', 'forumSources', 'purposeCode',
+        'invoiceCountPerMonth', 'avgInvoiceUsd', 'monthlyVolumeUsd',
+        'legacyBankMonthlyCostUsd', 'jpslMonthlyCostUsd', 'annualSavingsUsd',
+        'annualSavingsInr', 'pitchSummary', 'sourceUrls', 'usedFallback',
+        'activeModel', 'createdAt'
+      ]) &&
+      isValidId(data.enrichmentId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.leadId) &&
+      isMaxStr(data.legalName, 240) &&
+      isMaxStr(data.cin, 64) &&
+      isMaxStr(data.pitchSummary, 2000) &&
+      isMaxStr(data.get('mcaReportJson', ''), 12000) &&
+      data.sourceUrls is list && data.sourceUrls.size() <= 20 &&
+      data.usedFallback is bool &&
+      data.invoiceCountPerMonth is int && data.invoiceCountPerMonth >= 0 &&
+      data.avgInvoiceUsd is number && data.avgInvoiceUsd >= 0 &&
+      data.monthlyVolumeUsd is number && data.monthlyVolumeUsd >= 0 &&
+      data.legacyBankMonthlyCostUsd is number && data.legacyBankMonthlyCostUsd >= 0 &&
+      data.jpslMonthlyCostUsd is number && data.jpslMonthlyCostUsd >= 0 &&
+      data.annualSavingsUsd is number && data.annualSavingsUsd >= 0 &&
+      data.annualSavingsInr is number && data.annualSavingsInr >= 0 &&
+      (data.get('authorisedCapitalInr', null) == null || data.authorisedCapitalInr is number) &&
+      (data.get('paidUpCapitalInr', null) == null || data.paidUpCapitalInr is number) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll([
+        'contactId', 'ownerId', 'leadId', 'scopeId', 'runId', 'companyName',
+        'domain', 'fullName', 'rawTitle', 'normalizedRole', 'din', 'email',
+        'emailConfidence', 'mxValid', 'linkedinUrl', 'sourceNote', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'contactId', 'ownerId', 'leadId', 'scopeId', 'runId', 'companyName',
+        'domain', 'fullName', 'rawTitle', 'normalizedRole', 'din', 'email',
+        'phone', 'emailConfidence', 'mxValid', 'linkedinUrl', 'sourceNote', 'createdAt'
+      ]) &&
+      isValidId(data.contactId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.leadId) &&
+      isValidId(data.scopeId) &&
+      isStr(data.runId, 0, 128) &&
+      isStr(data.companyName, 0, 240) &&
+      isStr(data.domain, 0, 255) &&
+      isStr(data.fullName, 1, 160) &&
+      isStr(data.rawTitle, 0, 160) &&
+      isStr(data.normalizedRole, 0, 80) &&
+      isStr(data.din, 0, 40) &&
+      isStr(data.email, 0, 200) &&
+      (!('phone' in data) || isStr(data.phone, 0, 60)) &&
+      data.emailConfidence in ['verified', 'unverified', 'accept_all', 'no_match', 'no_mx'] &&
+      data.mxValid is bool &&
+      isStr(data.linkedinUrl, 0, 500) &&
+      isStr(data.sourceNote, 0, 300) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidPipelineRun(data) {
+      return data.keys().hasAll([
+        'runId', 'ownerId', 'scopeId', 'scopeName', 'triggerMode', 'status', 'aiMode',
+        'discoveredCount', 'dedupedCount', 'crawledCount', 'tier1Count', 'tier2Count',
+        'tier3Count', 'tier4Count', 'enrichedCount', 'contactsFoundCount', 'failedCount',
+        'primaryModel', 'usedFallback', 'fallbackCount', 'fallbackProvider',
+        'fallbackModel', 'modelNotice', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'runId', 'ownerId', 'scopeId', 'scopeName', 'triggerMode', 'status', 'aiMode',
+        'discoveredCount', 'dedupedCount', 'crawledCount', 'tier1Count', 'tier2Count',
+        'tier3Count', 'tier4Count', 'enrichedCount', 'contactsFoundCount', 'failedCount',
+        'primaryModel', 'usedFallback', 'fallbackCount', 'fallbackProvider',
+        'fallbackModel', 'modelNotice', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.runId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.scopeId) &&
+      isStr(data.scopeName, 1, 160) &&
+      data.triggerMode in ['daily_batch', 'source_harvest', 'manual_domains', 'single_reenrich', 'stage_run', 'uploaded_stage2'] &&
+      data.status in ['running', 'completed', 'failed', 'aborted'] &&
+      data.aiMode in ['lite_hybrid', 'lite_full', 'hydrogen_deep'] &&
+      data.discoveredCount is int && data.discoveredCount >= 0 &&
+      data.dedupedCount is int && data.dedupedCount >= 0 &&
+      data.crawledCount is int && data.crawledCount >= 0 &&
+      data.tier1Count is int && data.tier1Count >= 0 &&
+      data.tier2Count is int && data.tier2Count >= 0 &&
+      data.tier3Count is int && data.tier3Count >= 0 &&
+      data.tier4Count is int && data.tier4Count >= 0 &&
+      data.enrichedCount is int && data.enrichedCount >= 0 &&
+      data.contactsFoundCount is int && data.contactsFoundCount >= 0 &&
+      data.failedCount is int && data.failedCount >= 0 &&
+      isStr(data.primaryModel, 0, 120) &&
+      data.usedFallback is bool &&
+      data.fallbackCount is int && data.fallbackCount >= 0 &&
+      isStr(data.fallbackProvider, 0, 40) &&
+      isStr(data.fallbackModel, 0, 120) &&
+      isStr(data.modelNotice, 0, 500) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidRunAuditEntry(data) {
+      return data.keys().hasAll([
+        'entryId', 'ownerId', 'runId', 'scopeId', 'sheetCategory', 'outcome',
+        'phase', 'leadId', 'domain', 'companyName', 'badge', 'summary',
+        'errorReason', 'metricsText', 'usedFallback', 'activeModel', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'entryId', 'ownerId', 'runId', 'scopeId', 'sheetCategory', 'outcome',
+        'phase', 'leadId', 'domain', 'companyName', 'badge', 'summary',
+        'errorReason', 'metricsText', 'usedFallback', 'activeModel', 'createdAt'
+      ]) &&
+      isValidId(data.entryId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.runId) &&
+      isValidId(data.scopeId) &&
+      data.sheetCategory in ['runOverview', 'leadMaster', 'discoverySources', 'crawlEvidence', 'gateAudit', 'leadEnrichment', 'leadContacts'] &&
+      data.outcome in ['WORKED', 'FAILED', 'SKIPPED'] &&
+      isStr(data.phase, 0, 60) &&
+      isStr(data.leadId, 0, 128) &&
+      isStr(data.domain, 0, 255) &&
+      isStr(data.companyName, 0, 240) &&
+      isStr(data.badge, 0, 80) &&
+      isStr(data.summary, 0, 1000) &&
+      isStr(data.errorReason, 0, 1000) &&
+      isStr(data.metricsText, 0, 600) &&
+      data.usedFallback is bool &&
+      isStr(data.activeModel, 0, 120) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidDailyConfig(data) {
+      return data.keys().hasAll([
+        'configId', 'ownerId', 'activeScopeId', 'aiMode', 'defaultSystemModel',
+        'fallbackEnabled', 'fallbackProvider', 'fallbackModel',
+        'defaultMaxLeadsPerSource', 'defaultConcurrency', 'enableSearchGrounding',
+        'autoEnrichTier1And2', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'configId', 'ownerId', 'activeScopeId', 'aiMode', 'defaultSystemModel',
+        'fallbackEnabled', 'fallbackProvider', 'fallbackModel',
+        'defaultMaxLeadsPerSource', 'defaultConcurrency', 'enableSearchGrounding',
+        'autoEnrichTier1And2', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.configId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isStr(data.activeScopeId, 0, 128) &&
+      data.aiMode in ['lite_hybrid', 'lite_full', 'hydrogen_deep'] &&
+      isStr(data.defaultSystemModel, 1, 120) &&
+      data.fallbackEnabled is bool &&
+      data.fallbackProvider in ['gemini', 'claude'] &&
+      isStr(data.fallbackModel, 1, 120) &&
+      data.defaultMaxLeadsPerSource is int && data.defaultMaxLeadsPerSource >= 1 && data.defaultMaxLeadsPerSource <= 250 &&
+      data.defaultConcurrency is int && data.defaultConcurrency >= 1 && data.defaultConcurrency <= 5 &&
+      data.enableSearchGrounding is bool &&
+      data.autoEnrichTier1And2 is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidCustomSource(data) {
+      return data.keys().hasAll([
+        'sourceId', 'ownerId', 'scopeId', 'name', 'accessPattern', 'endpointUrl',
+        'enabled', 'jsonArrayPath', 'jsonWebsiteField', 'jsonNameField',
+        'jsonCityField', 'cssLinkSelector', 'manualListText', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'sourceId', 'ownerId', 'scopeId', 'name', 'accessPattern', 'endpointUrl',
+        'enabled', 'jsonArrayPath', 'jsonWebsiteField', 'jsonNameField',
+        'jsonCityField', 'cssLinkSelector', 'manualListText', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.sourceId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.scopeId) &&
+      isStr(data.name, 1, 160) &&
+      data.accessPattern in ['JSON_API', 'SSR_HTML', 'XML_SITEMAP', 'MANUAL_LIST'] &&
+      isStr(data.endpointUrl, 0, 1000) &&
+      data.enabled is bool &&
+      isStr(data.jsonArrayPath, 0, 200) &&
+      isStr(data.jsonWebsiteField, 0, 120) &&
+      isStr(data.jsonNameField, 0, 120) &&
+      isStr(data.jsonCityField, 0, 120) &&
+      isStr(data.cssLinkSelector, 0, 200) &&
+      isStr(data.manualListText, 0, 12000) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidGateRule(data) {
+      return data.keys().hasAll([
+        'ruleId', 'ownerId', 'scopeId', 'category', 'code', 'name', 'description',
+        'purposeCode', 'billingModel', 'sortOrder', 'enabled', 'isBuiltIn',
+        'isDeleted', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ruleId', 'ownerId', 'scopeId', 'category', 'code', 'name', 'description',
+        'purposeCode', 'billingModel', 'sortOrder', 'enabled', 'isBuiltIn',
+        'isDeleted', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.ruleId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.scopeId) &&
+      data.category in ['ICP', 'GATE', 'EXCLUSION', 'SIGNAL'] &&
+      isStr(data.code, 1, 40) &&
+      isStr(data.name, 1, 160) &&
+      isStr(data.description, 0, 1000) &&
+      isStr(data.purposeCode, 0, 40) &&
+      isStr(data.billingModel, 0, 120) &&
+      data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 9999 &&
+      data.enabled is bool &&
+      data.isBuiltIn is bool &&
+      data.isDeleted is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidMcpConnector(data) {
+      return data.keys().hasAll([
+        'connectorId', 'ownerId', 'scopeId', 'catalogId', 'name', 'provider',
+        'description', 'endpointUrl', 'docsUrl', 'transport', 'authType',
+        'authHeaderName', 'perspective', 'category', 'lifecycleStages',
+        'growthOutcomes', 'enabled', 'autoRunOnEnrich', 'defaultToolName',
+        'discoveredToolsJson', 'lastTestStatus', 'lastTestMessage',
+        'lastTestedAt', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'connectorId', 'ownerId', 'scopeId', 'catalogId', 'name', 'provider',
+        'description', 'endpointUrl', 'docsUrl', 'transport', 'authType',
+        'authHeaderName', 'perspective', 'category', 'lifecycleStages',
+        'growthOutcomes', 'enabled', 'autoRunOnEnrich', 'defaultToolName',
+        'discoveredToolsJson', 'lastTestStatus', 'lastTestMessage',
+        'lastTestedAt', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.connectorId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.scopeId) &&
+      isMaxStr(data.catalogId, 120) &&
+      isStr(data.name, 1, 160) &&
+      isMaxStr(data.provider, 120) &&
+      isMaxStr(data.description, 1000) &&
+      isStr(data.endpointUrl, 8, 1000) &&
+      isMaxStr(data.docsUrl, 600) &&
+      data.transport in ['streamable_http', 'sse'] &&
+      data.authType in ['none', 'bearer', 'api_key'] &&
+      isMaxStr(data.authHeaderName, 80) &&
+      data.perspective in ['lead_enrichment', 'lead_lifecycle', 'business_growth', 'full_funnel'] &&
+      isMaxStr(data.category, 80) &&
+      isStrList(data.lifecycleStages, 15) &&
+      isStrList(data.growthOutcomes, 15) &&
+      data.enabled is bool &&
+      data.autoRunOnEnrich is bool &&
+      isMaxStr(data.defaultToolName, 160) &&
+      isMaxStr(data.discoveredToolsJson, 12000) &&
+      data.lastTestStatus in ['untested', 'connected', 'error'] &&
+      isMaxStr(data.lastTestMessage, 400) &&
+      isMaxStr(data.lastTestedAt, 60) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidLeadMcpExecution(data) {
+      return data.keys().hasAll([
+        'executionId', 'ownerId', 'leadId', 'scopeId', 'connectorId',
+        'connectorName', 'toolName', 'lifecycleStage', 'status', 'summary',
+        'extractedDataJson', 'durationMs', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'executionId', 'ownerId', 'leadId', 'scopeId', 'connectorId',
+        'connectorName', 'toolName', 'lifecycleStage', 'status', 'summary',
+        'extractedDataJson', 'durationMs', 'createdAt'
+      ]) &&
+      isValidId(data.executionId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.leadId) &&
+      isValidId(data.scopeId) &&
+      isStr(data.connectorId, 1, 128) &&
+      isStr(data.connectorName, 1, 160) &&
+      isStr(data.toolName, 1, 160) &&
+      isMaxStr(data.lifecycleStage, 40) &&
+      data.status in ['WORKED', 'FAILED'] &&
+      isMaxStr(data.summary, 1500) &&
+      isMaxStr(data.extractedDataJson, 10000) &&
+      data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000 &&
+      data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+
+    match /accessGrants/{emailId} {
+      allow get: if isSignedIn() && isValidEmailId(emailId) && (userEmailLower() == emailId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidEmailId(emailId) &&
+        isValidAccessGrant(incoming()) &&
+        incoming().grantId == emailId &&
+        incoming().email == emailId &&
+        incoming().grantedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidEmailId(emailId) &&
+        isValidAccessGrant(incoming()) &&
+        incoming().grantId == existing().grantId &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'role', 'userType', 'allowedUserTypes', 'isActive', 'allScopes', 'allowedScopeIds',
+          'canView', 'canRun', 'canDownload', 'grantedByEmail', 'grantedByUid',
+          'notes', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidEmailId(emailId);
+    }
+
+    match /harvestScopes/{scopeId} {
+      allow get: if isSignedIn() && isValidId(scopeId) && (
+        resource == null
+          ? (isAdmin() || hasActiveGrant())
+          : (isOwner(existing().ownerId) || canViewScope(existing().scopeId))
+      );
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
+      allow create: if (isAdmin() || hasActiveGrant()) && isValidId(scopeId) &&
+        isValidHarvestScope(incoming()) &&
+        incoming().scopeId == scopeId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if (isScopeAdmin(existing().scopeId) || (hasActiveGrant() && existing().ownerId == request.auth.uid)) && isValidId(scopeId) &&
+        isValidHarvestScope(incoming()) &&
+        incoming().scopeId == existing().scopeId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().templateKey == existing().templateKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'targetDomain', 'entityLabel', 'status',
+          'defaultPurposeCode', 'evaluatorPromptContext', 'enabledSources',
+          'aiMode', 'maxLeadsPerRun', 'concurrency', 'autoEnrichTier1And2',
+          'enableSearchGrounding', 'dailyEmailTarget', 'targetAudiences', 'updatedAt'
+        ]);
+      allow delete: if (isGlobalAdmin() || (hasActiveGrant() && existing().ownerId == request.auth.uid)) && isValidId(scopeId);
+    }
+
+    match /leads/{leadId} {
+      allow get: if isSignedIn() && isValidId(leadId) && (
+        resource == null
+          ? (isAdmin() || hasActiveGrant())
+          : (isOwner(existing().ownerId) || canViewScope(existing().scopeId))
+      );
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
+      allow create: if isSignedIn() && isValidId(leadId) &&
+        isValidLeadMaster(incoming()) &&
+        incoming().leadId == leadId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        canRunScope(incoming().scopeId) &&
+        exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId));
+      allow update: if isSignedIn() && isValidId(leadId) &&
+        isValidLeadMaster(incoming()) &&
+        (((isAdmin() || hasActiveGrant()) && existing().ownerId == request.auth.uid) || canRunScope(existing().scopeId)) &&
+        incoming().leadId == existing().leadId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().scopeId == existing().scopeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastRunId', 'domain', 'companyName', 'city', 'country',
+            'pipelineStatus', 'qualificationTier', 'icpSegment', 'isExcluded',
+            'isQualified', 'triggeredExclusions', 'matchedSignalsCount',
+            'discoverySourceCount', 'crawlPagesCount', 'contactsCount', 'mxValid',
+            'estimatedTicketUsd', 'estimatedHeadcount', 'annualSavingsUsd',
+            'annualSavingsInr', 'purposeCode', 'legalName', 'cin',
+            'entityType', 'llpin', 'gstin', 'pan', 'companyStatus', 'mcaConfidence', 'statusFlagged',
+            'primaryEmail', 'primaryPhone', 'annualTurnover', 'forumSourcesCount',
+            'summary', 'usedFallback', 'activeProvider', 'activeModel', 'modelNotice',
+            'lifecycleStage', 'lifecycleNotes', 'crmExternalUrl', 'lastMcpSyncAt',
+            'mcpEnrichedCount', 'updatedAt'
+          ])
+        );
+      allow delete: if isSignedIn() && isValidId(leadId) && (isOwner(existing().ownerId) || isScopeAdmin(existing().scopeId));
+
+      match /discoverySources/{sourceId} {
+        allow get: if isSignedIn() && isValidId(leadId) && isValidId(sourceId) && canViewLead(leadId);
+        allow list: if isSignedIn() && isValidId(leadId) && canViewLead(leadId);
+        allow create: if isSignedIn() && isValidId(leadId) && isValidId(sourceId) &&
+          isValidDiscoverySource(incoming()) &&
+          incoming().sourceRecordId == sourceId &&
+          incoming().leadId == leadId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunLead(leadId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(leadId) && isValidId(sourceId) && canAdminLead(leadId);
+      }
+
+      match /crawlEvidence/{evidenceId} {
+        allow get: if isSignedIn() && isValidId(leadId) && isValidId(evidenceId) && canViewLead(leadId);
+        allow list: if isSignedIn() && isValidId(leadId) && canViewLead(leadId);
+        allow create: if isSignedIn() && isValidId(leadId) && isValidId(evidenceId) &&
+          isValidCrawlEvidence(incoming()) &&
+          incoming().evidenceId == evidenceId &&
+          incoming().leadId == leadId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunLead(leadId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(leadId) && isValidId(evidenceId) && canAdminLead(leadId);
+      }
+
+      match /gateAudits/{auditId} {
+        allow get: if isSignedIn() && isValidId(leadId) && isValidId(auditId) && canViewLead(leadId);
+        allow list: if isSignedIn() && isValidId(leadId) && canViewLead(leadId);
+        allow create: if isSignedIn() && isValidId(leadId) && isValidId(auditId) &&
+          isValidGateAudit(incoming()) &&
+          incoming().auditId == auditId &&
+          incoming().leadId == leadId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunLead(leadId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(leadId) && isValidId(auditId) && canAdminLead(leadId);
+      }
+
+      match /enrichments/{enrichmentId} {
+        allow get: if isSignedIn() && isValidId(leadId) && isValidId(enrichmentId) && canViewLead(leadId);
+        allow list: if isSignedIn() && isValidId(leadId) && canViewLead(leadId);
+        allow create: if isSignedIn() && isValidId(leadId) && isValidId(enrichmentId) &&
+          isValidEnrichment(incoming()) &&
+          incoming().enrichmentId == enrichmentId &&
+          incoming().leadId == leadId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunLead(leadId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(leadId) && isValidId(enrichmentId) && canAdminLead(leadId);
+      }
+
+      match /contacts/{contactId} {
+        allow get: if isSignedIn() && isValidId(leadId) && isValidId(contactId) && canViewLead(leadId);
+        allow list: if isSignedIn() && isValidId(leadId) && canViewLead(leadId);
+        allow create: if isSignedIn() && isValidId(leadId) && isValidId(contactId) &&
+          isValidContact(incoming()) &&
+          incoming().contactId == contactId &&
+          incoming().leadId == leadId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunLead(leadId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(leadId) && isValidId(contactId) && canAdminLead(leadId);
+      }
+
+      match /mcpExecutions/{executionId} {
+        allow get: if isSignedIn() && isValidId(leadId) && isValidId(executionId) && canViewLead(leadId);
+        allow list: if isSignedIn() && isValidId(leadId) && canViewLead(leadId);
+        allow create: if isSignedIn() && isValidId(leadId) && isValidId(executionId) &&
+          isValidLeadMcpExecution(incoming()) &&
+          incoming().executionId == executionId &&
+          incoming().leadId == leadId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunLead(leadId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(leadId) && isValidId(executionId) && canAdminLead(leadId);
+      }
+    }
+
+    match /pipelineRuns/{runId} {
+      allow get: if isSignedIn() && isValidId(runId) && (
+        resource == null
+          ? (isAdmin() || hasActiveGrant())
+          : (isOwner(existing().ownerId) || canViewScope(existing().scopeId))
+      );
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
+      allow create: if isSignedIn() && isValidId(runId) &&
+        isValidPipelineRun(incoming()) &&
+        incoming().runId == runId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status == 'running' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        canRunScope(incoming().scopeId) &&
+        exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId));
+      allow update: if isSignedIn() && isValidId(runId) &&
+        isValidPipelineRun(incoming()) &&
+        (((isAdmin() || hasActiveGrant()) && existing().ownerId == request.auth.uid) || canRunScope(existing().scopeId)) &&
+        incoming().runId == existing().runId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().scopeId == existing().scopeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().status == 'running' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'discoveredCount', 'dedupedCount', 'crawledCount',
+              'tier1Count', 'tier2Count', 'tier3Count', 'tier4Count',
+              'enrichedCount', 'contactsFoundCount', 'failedCount',
+              'usedFallback', 'fallbackCount', 'fallbackProvider',
+              'fallbackModel', 'modelNotice', 'updatedAt'
+            ])
+          ) ||
+          isAdmin()
+        );
+      allow delete: if isSignedIn() && isValidId(runId) && (isOwner(existing().ownerId) || isScopeAdmin(existing().scopeId));
+
+      match /auditEntries/{entryId} {
+        allow get: if isSignedIn() && isValidId(runId) && isValidId(entryId) && canViewRun(runId);
+        allow list: if isSignedIn() && isValidId(runId) && canViewRun(runId);
+        allow create: if isSignedIn() && isValidId(runId) && isValidId(entryId) &&
+          isValidRunAuditEntry(incoming()) &&
+          incoming().entryId == entryId &&
+          incoming().runId == runId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunPipeline(runId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(runId) && isValidId(entryId) && canAdminRun(runId);
+      }
+    }
+
+    match /dailyConfigs/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && (
+        resource == null
+          ? (configId == request.auth.uid || isAdmin())
+          : isOwner(existing().ownerId)
+      );
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && (isAdmin() || hasActiveGrant()) && isValidId(configId) &&
+        isValidDailyConfig(incoming()) &&
+        incoming().configId == configId &&
+        incoming().ownerId == request.auth.uid &&
+        configId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && (isAdmin() || hasActiveGrant()) && isValidId(configId) &&
+        isValidDailyConfig(incoming()) &&
+        isOwner(existing().ownerId) &&
+        incoming().configId == existing().configId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeScopeId', 'aiMode', 'defaultSystemModel', 'fallbackEnabled',
+            'fallbackProvider', 'fallbackModel', 'defaultMaxLeadsPerSource',
+            'defaultConcurrency', 'enableSearchGrounding', 'autoEnrichTier1And2',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isSignedIn() && isValidId(configId) && isOwner(existing().ownerId);
+    }
+
+    match /customSources/{sourceId} {
+      allow get: if isSignedIn() && isValidId(sourceId) && (
+        resource == null
+          ? (isAdmin() || hasActiveGrant())
+          : (isOwner(existing().ownerId) || canViewScope(existing().scopeId))
+      );
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
+      allow create: if isScopeAdmin(incoming().scopeId) && isValidId(sourceId) &&
+        isValidCustomSource(incoming()) &&
+        incoming().sourceId == sourceId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId));
+      allow update: if isScopeAdmin(existing().scopeId) && isScopeAdmin(incoming().scopeId) && isValidId(sourceId) &&
+        isValidCustomSource(incoming()) &&
+        incoming().sourceId == existing().sourceId &&
+        incoming().ownerId == existing().ownerId &&
+        (isGlobalAdmin() || incoming().scopeId == existing().scopeId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'scopeId', 'name', 'accessPattern', 'endpointUrl', 'enabled',
+          'jsonArrayPath', 'jsonWebsiteField', 'jsonNameField', 'jsonCityField',
+          'cssLinkSelector', 'manualListText', 'updatedAt'
+        ]);
+      allow delete: if isScopeAdmin(existing().scopeId) && isValidId(sourceId);
+    }
+
+    match /gateRules/{ruleId} {
+      allow get: if isSignedIn() && isValidId(ruleId) && (
+        resource == null
+          ? (isAdmin() || hasActiveGrant())
+          : (isOwner(existing().ownerId) || canViewScope(existing().scopeId))
+      );
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
+      allow create: if isScopeAdmin(incoming().scopeId) && isValidId(ruleId) &&
+        isValidGateRule(incoming()) &&
+        incoming().ruleId == ruleId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId));
+      allow update: if isScopeAdmin(existing().scopeId) && isValidId(ruleId) &&
+        isValidGateRule(incoming()) &&
+        incoming().ruleId == existing().ruleId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().scopeId == existing().scopeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'category', 'code', 'name', 'description', 'purposeCode',
+          'billingModel', 'sortOrder', 'enabled', 'isDeleted', 'updatedAt'
+        ]);
+      allow delete: if isScopeAdmin(existing().scopeId) && isValidId(ruleId);
+    }
+
+    match /mcpConnectors/{connectorId} {
+      allow get: if isSignedIn() && isValidId(connectorId) && (
+        resource == null
+          ? (isAdmin() || hasActiveGrant())
+          : (isOwner(existing().ownerId) || canViewMcpScope(existing().scopeId))
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        canViewMcpScope(existing().scopeId)
+      );
+      allow create: if isSignedIn() && isValidId(connectorId) &&
+        isValidMcpConnector(incoming()) &&
+        incoming().connectorId == connectorId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().scopeId == 'ALL' && isAdmin()) ||
+          (
+            incoming().scopeId != 'ALL' &&
+            isScopeAdmin(incoming().scopeId) &&
+            exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId))
+          )
+        );
+      allow update: if isSignedIn() && isValidId(connectorId) &&
+        isValidMcpConnector(incoming()) &&
+        incoming().connectorId == existing().connectorId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isGlobalAdmin() ||
+          (
+            existing().scopeId != 'ALL' &&
+            incoming().scopeId == existing().scopeId &&
+            isScopeAdmin(existing().scopeId)
+          )
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'scopeId', 'catalogId', 'name', 'provider', 'description', 'endpointUrl',
+          'docsUrl', 'transport', 'authType', 'authHeaderName', 'perspective',
+          'category', 'lifecycleStages', 'growthOutcomes', 'enabled',
+          'autoRunOnEnrich', 'defaultToolName', 'discoveredToolsJson',
+          'lastTestStatus', 'lastTestMessage', 'lastTestedAt', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(connectorId) && (
+        isGlobalAdmin() ||
+        (existing().scopeId != 'ALL' && isScopeAdmin(existing().scopeId))
+      );
+    }
+
+    // Collection group query for Contacts & Exports view across permitted scopes
+    match /{path=**}/contacts/{contactId} {
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
+    }
+  }
+}

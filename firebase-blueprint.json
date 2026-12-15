@@ -1,0 +1,594 @@
+{
+  "entities": {
+    "HarvestScope": {
+      "title": "HarvestScope",
+      "description": "Independent operational harvesting scope combining catalogues, ruleset context, and execution defaults.",
+      "type": "object",
+      "properties": {
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "targetDomain": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "entityLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "templateKey": { "type": "string", "enum": ["jpsl_crossborder", "b2b_saas_partners", "vendor_compliance", "custom"] },
+        "status": { "type": "string", "enum": ["active", "paused", "archived"] },
+        "defaultPurposeCode": { "type": "string", "maxLength": 40 },
+        "evaluatorPromptContext": { "type": "string", "maxLength": 4000 },
+        "enabledSources": { "type": "array" },
+        "aiMode": { "type": "string", "enum": ["lite_hybrid", "lite_full", "hydrogen_deep"] },
+        "maxLeadsPerRun": { "type": "integer" },
+        "concurrency": { "type": "integer" },
+        "autoEnrichTier1And2": { "type": "boolean" },
+        "enableSearchGrounding": { "type": "boolean" },
+        "dailyEmailTarget": { "type": "integer", "description": "Optional per-scope daily email contacts goal (1 to 5000)." },
+        "targetAudiences": { "type": "array", "description": "Multi-select target audience categories (Businesses, Individuals, and scope-specific categories)." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "scopeId", "ownerId", "name", "description", "targetDomain", "entityLabel",
+        "templateKey", "status", "defaultPurposeCode", "evaluatorPromptContext",
+        "enabledSources", "aiMode", "maxLeadsPerRun", "concurrency",
+        "autoEnrichTier1And2", "enableSearchGrounding", "createdAt", "updatedAt"
+      ]
+    },
+    "LeadMaster": {
+      "title": "LeadMaster",
+      "description": "Canonical deduplicated organization record scoped to a HarvestScope.",
+      "type": "object",
+      "properties": {
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastRunId": { "type": "string", "maxLength": 128 },
+        "domain": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "city": { "type": "string", "maxLength": 120 },
+        "country": { "type": "string", "maxLength": 80 },
+        "pipelineStatus": { "type": "string", "enum": ["DISCOVERED", "CRAWLED", "AUDITED", "ENRICHED", "FAILED"] },
+        "qualificationTier": { "type": "string", "enum": ["PENDING", "TIER_1_CLEAN", "TIER_2_OVERCAP", "TIER_3_REVIEW", "TIER_4_FAIL"] },
+        "icpSegment": { "type": "string", "maxLength": 80 },
+        "isExcluded": { "type": "boolean" },
+        "isQualified": { "type": "boolean" },
+        "triggeredExclusions": { "type": "array" },
+        "matchedSignalsCount": { "type": "integer" },
+        "discoverySourceCount": { "type": "integer" },
+        "crawlPagesCount": { "type": "integer" },
+        "contactsCount": { "type": "integer" },
+        "mxValid": { "type": "boolean" },
+        "estimatedTicketUsd": { "type": "number" },
+        "estimatedHeadcount": { "type": "integer" },
+        "annualSavingsUsd": { "type": "number" },
+        "annualSavingsInr": { "type": "number" },
+        "purposeCode": { "type": "string", "maxLength": 40 },
+        "legalName": { "type": "string", "maxLength": 240 },
+        "cin": { "type": "string", "maxLength": 64 },
+        "entityType": { "type": "string", "maxLength": 40 },
+        "llpin": { "type": "string", "maxLength": 32 },
+        "gstin": { "type": "string", "maxLength": 32 },
+        "pan": { "type": "string", "maxLength": 20 },
+        "companyStatus": { "type": "string", "maxLength": 60 },
+        "mcaConfidence": { "type": "string", "maxLength": 16 },
+        "statusFlagged": { "type": "boolean" },
+        "primaryEmail": { "type": "string", "maxLength": 200 },
+        "primaryPhone": { "type": "string", "maxLength": 60 },
+        "annualTurnover": { "type": "string", "maxLength": 120 },
+        "forumSourcesCount": { "type": "integer" },
+        "summary": { "type": "string", "maxLength": 1500 },
+        "usedFallback": { "type": "boolean" },
+        "activeProvider": { "type": "string", "maxLength": 40 },
+        "activeModel": { "type": "string", "maxLength": 120 },
+        "modelNotice": { "type": "string", "maxLength": 500 },
+        "lifecycleStage": {
+          "type": "string",
+          "enum": ["NEW", "ENRICHING", "QUALIFIED", "OUTREACH", "ENGAGED", "PROPOSAL", "WON", "NURTURE", "DISQUALIFIED"]
+        },
+        "lifecycleNotes": { "type": "string", "maxLength": 1500 },
+        "crmExternalUrl": { "type": "string", "maxLength": 600 },
+        "lastMcpSyncAt": { "type": "string", "maxLength": 60 },
+        "mcpEnrichedCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "leadId", "ownerId", "scopeId", "lastRunId", "domain", "companyName",
+        "city", "country", "pipelineStatus", "qualificationTier", "icpSegment",
+        "isExcluded", "isQualified", "triggeredExclusions", "matchedSignalsCount",
+        "discoverySourceCount", "crawlPagesCount", "contactsCount", "mxValid",
+        "estimatedTicketUsd", "estimatedHeadcount", "annualSavingsUsd", "annualSavingsInr",
+        "purposeCode", "legalName", "cin", "summary", "usedFallback", "activeProvider",
+        "activeModel", "modelNotice", "createdAt", "updatedAt"
+      ]
+    },
+    "LeadDiscoverySource": {
+      "title": "LeadDiscoverySource",
+      "description": "Provenance record of a discovery catalogue where a lead was observed.",
+      "type": "object",
+      "properties": {
+        "sourceRecordId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceCategory": { "type": "string", "maxLength": 80 },
+        "sourceUrl": { "type": "string", "maxLength": 1000 },
+        "rawCardPayload": { "type": "string", "maxLength": 4000 },
+        "discoveredAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sourceRecordId", "ownerId", "leadId", "sourceId", "sourceName",
+        "sourceCategory", "sourceUrl", "rawCardPayload", "discoveredAt", "createdAt"
+      ]
+    },
+    "CrawlEvidence": {
+      "title": "CrawlEvidence",
+      "description": "Forensic crawl snapshot of a single website subpath.",
+      "type": "object",
+      "properties": {
+        "evidenceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "url": { "type": "string", "maxLength": 1000 },
+        "subpath": { "type": "string", "maxLength": 200 },
+        "httpStatus": { "type": "integer" },
+        "sha256Hash": { "type": "string", "maxLength": 128 },
+        "pageTitle": { "type": "string", "maxLength": 300 },
+        "extractedTextClean": { "type": "string", "maxLength": 25000 },
+        "emails": { "type": "array" },
+        "phones": { "type": "array" },
+        "currencies": { "type": "array" },
+        "techStack": { "type": "array" },
+        "legalMentions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "evidenceId", "ownerId", "leadId", "url", "subpath", "httpStatus",
+        "sha256Hash", "pageTitle", "extractedTextClean", "emails", "phones",
+        "currencies", "techStack", "legalMentions", "createdAt"
+      ]
+    },
+    "GateAudit": {
+      "title": "GateAudit",
+      "description": "Two-layer exclusion and ordered gate qualification audit result.",
+      "type": "object",
+      "properties": {
+        "auditId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "runId": { "type": "string", "maxLength": 128 },
+        "qualificationTier": { "type": "string", "enum": ["TIER_1_CLEAN", "TIER_2_OVERCAP", "TIER_3_REVIEW", "TIER_4_FAIL"] },
+        "icpSegment": { "type": "string", "maxLength": 80 },
+        "isExcluded": { "type": "boolean" },
+        "isQualified": { "type": "boolean" },
+        "g1Pass": { "type": "boolean" },
+        "g2Pass": { "type": "boolean" },
+        "g3Pass": { "type": "boolean" },
+        "g4Pass": { "type": "boolean" },
+        "g5Pass": { "type": "boolean" },
+        "g6Pass": { "type": "boolean" },
+        "g7Pass": { "type": "boolean" },
+        "triggeredExclusions": { "type": "array" },
+        "matchedSignals": { "type": "array" },
+        "citations": { "type": "array" },
+        "rationale": { "type": "string", "maxLength": 2000 },
+        "evaluationLayer": { "type": "string", "enum": ["deterministic_prescreen", "ai_structured_audit"] },
+        "estimatedTicketUsd": { "type": "number" },
+        "estimatedHeadcount": { "type": "integer" },
+        "usedFallback": { "type": "boolean" },
+        "primaryModel": { "type": "string", "maxLength": 120 },
+        "activeProvider": { "type": "string", "maxLength": 40 },
+        "activeModel": { "type": "string", "maxLength": 120 },
+        "modelNotice": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "auditId", "ownerId", "leadId", "scopeId", "runId", "qualificationTier",
+        "icpSegment", "isExcluded", "isQualified", "g1Pass", "g2Pass", "g3Pass",
+        "g4Pass", "g5Pass", "g6Pass", "g7Pass", "triggeredExclusions", "matchedSignals",
+        "citations", "rationale", "evaluationLayer", "estimatedTicketUsd", "estimatedHeadcount",
+        "usedFallback", "primaryModel", "activeProvider", "activeModel", "modelNotice", "createdAt"
+      ]
+    },
+    "LeadEnrichment": {
+      "title": "LeadEnrichment",
+      "description": "Statutory corporate profile and commercial FX savings math.",
+      "type": "object",
+      "properties": {
+        "enrichmentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "legalName": { "type": "string", "maxLength": 240 },
+        "cin": { "type": "string", "maxLength": 64 },
+        "entityType": { "type": "string", "maxLength": 40 },
+        "llpin": { "type": "string", "maxLength": 32 },
+        "gstin": { "type": "string", "maxLength": 32 },
+        "pan": { "type": "string", "maxLength": 20 },
+        "rocState": { "type": "string", "maxLength": 120 },
+        "incorporationDate": { "type": "string", "maxLength": 60 },
+        "paidUpCapital": { "type": "string", "maxLength": 80 },
+        "companyStatus": { "type": "string", "maxLength": 60 },
+        "companyClass": { "type": "string", "maxLength": 60 },
+        "authorisedCapitalInr": { "type": "number" },
+        "paidUpCapitalInr": { "type": "number" },
+        "registeredAddress": { "type": "string", "maxLength": 500 },
+        "state": { "type": "string", "maxLength": 80 },
+        "nicCode": { "type": "string", "maxLength": 40 },
+        "industry": { "type": "string", "maxLength": 160 },
+        "mcaEmail": { "type": "string", "maxLength": 200 },
+        "mcaConfidence": { "type": "string", "maxLength": 16 },
+        "statusFlagged": { "type": "boolean" },
+        "legalNameSourceUrl": { "type": "string", "maxLength": 500 },
+        "cinSourceUrl": { "type": "string", "maxLength": 500 },
+        "mcaNotes": { "type": "string", "maxLength": 1000 },
+        "mcaReportJson": { "type": "string", "maxLength": 12000 },
+        "annualTurnover": { "type": "string", "maxLength": 120 },
+        "turnoverSource": { "type": "string", "maxLength": 160 },
+        "companyEmails": { "type": "array" },
+        "companyPhones": { "type": "array" },
+        "forumSources": { "type": "array" },
+        "purposeCode": { "type": "string", "maxLength": 40 },
+        "invoiceCountPerMonth": { "type": "integer" },
+        "avgInvoiceUsd": { "type": "number" },
+        "monthlyVolumeUsd": { "type": "number" },
+        "legacyBankMonthlyCostUsd": { "type": "number" },
+        "jpslMonthlyCostUsd": { "type": "number" },
+        "annualSavingsUsd": { "type": "number" },
+        "annualSavingsInr": { "type": "number" },
+        "pitchSummary": { "type": "string", "maxLength": 2000 },
+        "sourceUrls": { "type": "array" },
+        "usedFallback": { "type": "boolean" },
+        "activeModel": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "enrichmentId", "ownerId", "leadId", "legalName", "cin", "rocState",
+        "incorporationDate", "paidUpCapital", "companyStatus", "purposeCode",
+        "invoiceCountPerMonth", "avgInvoiceUsd", "monthlyVolumeUsd",
+        "legacyBankMonthlyCostUsd", "jpslMonthlyCostUsd", "annualSavingsUsd",
+        "annualSavingsInr", "pitchSummary", "sourceUrls", "usedFallback",
+        "activeModel", "createdAt"
+      ]
+    },
+    "LeadContact": {
+      "title": "LeadContact",
+      "description": "Strict role-filtered executive or finance decision-maker contact.",
+      "type": "object",
+      "properties": {
+        "contactId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "runId": { "type": "string", "maxLength": 128 },
+        "companyName": { "type": "string", "maxLength": 240 },
+        "domain": { "type": "string", "maxLength": 255 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "rawTitle": { "type": "string", "maxLength": 160 },
+        "normalizedRole": { "type": "string", "maxLength": 80 },
+        "din": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 60 },
+        "emailConfidence": { "type": "string", "enum": ["verified", "unverified", "accept_all", "no_match", "no_mx"] },
+        "mxValid": { "type": "boolean" },
+        "linkedinUrl": { "type": "string", "maxLength": 500 },
+        "sourceNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "contactId", "ownerId", "leadId", "scopeId", "runId", "companyName",
+        "domain", "fullName", "rawTitle", "normalizedRole", "din", "email",
+        "emailConfidence", "mxValid", "linkedinUrl", "sourceNote", "createdAt"
+      ]
+    },
+    "PipelineRun": {
+      "title": "PipelineRun",
+      "description": "Execution summary and model provenance record for a single batch or manual pipeline run.",
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "triggerMode": { "type": "string", "enum": ["daily_batch", "source_harvest", "manual_domains", "single_reenrich", "stage_run", "uploaded_stage2"] },
+        "status": { "type": "string", "enum": ["running", "completed", "failed", "aborted"] },
+        "aiMode": { "type": "string", "enum": ["lite_hybrid", "lite_full", "hydrogen_deep"] },
+        "discoveredCount": { "type": "integer" },
+        "dedupedCount": { "type": "integer" },
+        "crawledCount": { "type": "integer" },
+        "tier1Count": { "type": "integer" },
+        "tier2Count": { "type": "integer" },
+        "tier3Count": { "type": "integer" },
+        "tier4Count": { "type": "integer" },
+        "enrichedCount": { "type": "integer" },
+        "contactsFoundCount": { "type": "integer" },
+        "failedCount": { "type": "integer" },
+        "primaryModel": { "type": "string", "maxLength": 120 },
+        "usedFallback": { "type": "boolean" },
+        "fallbackCount": { "type": "integer" },
+        "fallbackProvider": { "type": "string", "maxLength": 40 },
+        "fallbackModel": { "type": "string", "maxLength": 120 },
+        "modelNotice": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "runId", "ownerId", "scopeId", "scopeName", "triggerMode", "status", "aiMode",
+        "discoveredCount", "dedupedCount", "crawledCount", "tier1Count", "tier2Count",
+        "tier3Count", "tier4Count", "enrichedCount", "contactsFoundCount", "failedCount",
+        "primaryModel", "usedFallback", "fallbackCount", "fallbackProvider",
+        "fallbackModel", "modelNotice", "createdAt", "updatedAt"
+      ]
+    },
+    "RunAuditEntry": {
+      "title": "RunAuditEntry",
+      "description": "Granular phase audit entry logged across the 7 operational sheet views.",
+      "type": "object",
+      "properties": {
+        "entryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sheetCategory": {
+          "type": "string",
+          "enum": ["runOverview", "leadMaster", "discoverySources", "crawlEvidence", "gateAudit", "leadEnrichment", "leadContacts"]
+        },
+        "outcome": { "type": "string", "enum": ["WORKED", "FAILED", "SKIPPED"] },
+        "phase": { "type": "string", "maxLength": 60 },
+        "leadId": { "type": "string", "maxLength": 128 },
+        "domain": { "type": "string", "maxLength": 255 },
+        "companyName": { "type": "string", "maxLength": 240 },
+        "badge": { "type": "string", "maxLength": 80 },
+        "summary": { "type": "string", "maxLength": 1000 },
+        "errorReason": { "type": "string", "maxLength": 1000 },
+        "metricsText": { "type": "string", "maxLength": 600 },
+        "usedFallback": { "type": "boolean" },
+        "activeModel": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "entryId", "ownerId", "runId", "scopeId", "sheetCategory", "outcome",
+        "phase", "leadId", "domain", "companyName", "badge", "summary",
+        "errorReason", "metricsText", "usedFallback", "activeModel", "createdAt"
+      ]
+    },
+    "DailyConfig": {
+      "title": "DailyConfig",
+      "description": "Non-secret operator workspace settings and fallback model policy (never stores API keys).",
+      "type": "object",
+      "properties": {
+        "configId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "activeScopeId": { "type": "string", "maxLength": 128 },
+        "aiMode": { "type": "string", "enum": ["lite_hybrid", "lite_full", "hydrogen_deep"] },
+        "defaultSystemModel": { "type": "string", "maxLength": 120 },
+        "fallbackEnabled": { "type": "boolean" },
+        "fallbackProvider": { "type": "string", "enum": ["gemini", "claude"] },
+        "fallbackModel": { "type": "string", "maxLength": 120 },
+        "defaultMaxLeadsPerSource": { "type": "integer" },
+        "defaultConcurrency": { "type": "integer" },
+        "enableSearchGrounding": { "type": "boolean" },
+        "autoEnrichTier1And2": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "configId", "ownerId", "activeScopeId", "aiMode", "defaultSystemModel",
+        "fallbackEnabled", "fallbackProvider", "fallbackModel",
+        "defaultMaxLeadsPerSource", "defaultConcurrency", "enableSearchGrounding",
+        "autoEnrichTier1And2", "createdAt", "updatedAt"
+      ]
+    },
+    "CustomSource": {
+      "title": "CustomSource",
+      "description": "User-defined discovery catalogue connector bound to a scope or workspace.",
+      "type": "object",
+      "properties": {
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "accessPattern": { "type": "string", "enum": ["JSON_API", "SSR_HTML", "XML_SITEMAP", "MANUAL_LIST"] },
+        "endpointUrl": { "type": "string", "maxLength": 1000 },
+        "enabled": { "type": "boolean" },
+        "jsonArrayPath": { "type": "string", "maxLength": 200 },
+        "jsonWebsiteField": { "type": "string", "maxLength": 120 },
+        "jsonNameField": { "type": "string", "maxLength": 120 },
+        "jsonCityField": { "type": "string", "maxLength": 120 },
+        "cssLinkSelector": { "type": "string", "maxLength": 200 },
+        "manualListText": { "type": "string", "maxLength": 12000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sourceId", "ownerId", "scopeId", "name", "accessPattern", "endpointUrl",
+        "enabled", "jsonArrayPath", "jsonWebsiteField", "jsonNameField",
+        "jsonCityField", "cssLinkSelector", "manualListText", "createdAt", "updatedAt"
+      ]
+    },
+    "GateRule": {
+      "title": "GateRule",
+      "description": "Scope-bound qualification rule across ICP, GATE, EXCLUSION, or SIGNAL categories.",
+      "type": "object",
+      "properties": {
+        "ruleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["ICP", "GATE", "EXCLUSION", "SIGNAL"] },
+        "code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "purposeCode": { "type": "string", "maxLength": 40 },
+        "billingModel": { "type": "string", "maxLength": 120 },
+        "sortOrder": { "type": "integer" },
+        "enabled": { "type": "boolean" },
+        "isBuiltIn": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ruleId", "ownerId", "scopeId", "category", "code", "name", "description",
+        "purposeCode", "billingModel", "sortOrder", "enabled", "isBuiltIn",
+        "isDeleted", "createdAt", "updatedAt"
+      ]
+    },
+    "AccessGrant": {
+      "title": "AccessGrant",
+      "description": "Admin-managed email access control grant supporting Super Admin (all scopes + full chat control), Tech User (per-scope + code/file suggestions & edits via chat), and Business User (per-scope live app features only).",
+      "type": "object",
+      "properties": {
+        "grantId": { "type": "string", "minLength": 5, "maxLength": 254, "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 254, "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["viewer", "operator", "admin"] },
+        "userType": { "type": "string", "enum": ["business", "tech", "super_admin"], "description": "Primary persona tier: super_admin (Global Admin, allScopes=true), tech (code & file editing in chat), or business (live app features only)." },
+        "allowedUserTypes": { "type": "array", "description": "Optional list of personas this user may switch between (super_admin holds all 3; non-super-admins hold any subset of tech and business)." },
+        "isActive": { "type": "boolean" },
+        "allScopes": { "type": "boolean", "description": "Must be false unless role is admin (Super Admin only)." },
+        "allowedScopeIds": { "type": "array" },
+        "canView": { "type": "boolean" },
+        "canRun": { "type": "boolean" },
+        "canDownload": { "type": "boolean" },
+        "grantedByEmail": { "type": "string", "minLength": 5, "maxLength": 254 },
+        "grantedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "grantId", "email", "displayName", "role", "isActive", "allScopes",
+        "allowedScopeIds", "canView", "canRun", "canDownload",
+        "grantedByEmail", "grantedByUid", "notes", "createdAt", "updatedAt"
+      ]
+    },
+    "McpConnector": {
+      "title": "McpConnector",
+      "description": "Non-secret Model Context Protocol (MCP) server configuration bound to a workspace or scope for lead enrichment and lifecycle management (auth tokens remain client-local).",
+      "type": "object",
+      "properties": {
+        "connectorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "catalogId": { "type": "string", "maxLength": 120 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "provider": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "endpointUrl": { "type": "string", "minLength": 8, "maxLength": 1000 },
+        "docsUrl": { "type": "string", "maxLength": 600 },
+        "transport": { "type": "string", "enum": ["streamable_http", "sse"] },
+        "authType": { "type": "string", "enum": ["none", "bearer", "api_key"] },
+        "authHeaderName": { "type": "string", "maxLength": 80 },
+        "perspective": { "type": "string", "enum": ["lead_enrichment", "lead_lifecycle", "business_growth", "full_funnel"] },
+        "category": { "type": "string", "maxLength": 80 },
+        "lifecycleStages": { "type": "array" },
+        "growthOutcomes": { "type": "array" },
+        "enabled": { "type": "boolean" },
+        "autoRunOnEnrich": { "type": "boolean" },
+        "defaultToolName": { "type": "string", "maxLength": 160 },
+        "discoveredToolsJson": { "type": "string", "maxLength": 12000 },
+        "lastTestStatus": { "type": "string", "enum": ["untested", "connected", "error"] },
+        "lastTestMessage": { "type": "string", "maxLength": 400 },
+        "lastTestedAt": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "connectorId", "ownerId", "scopeId", "catalogId", "name", "provider",
+        "description", "endpointUrl", "docsUrl", "transport", "authType",
+        "authHeaderName", "perspective", "category", "lifecycleStages",
+        "growthOutcomes", "enabled", "autoRunOnEnrich", "defaultToolName",
+        "discoveredToolsJson", "lastTestStatus", "lastTestMessage",
+        "lastTestedAt", "createdAt", "updatedAt"
+      ]
+    },
+    "LeadMcpExecution": {
+      "title": "LeadMcpExecution",
+      "description": "Audit record of an MCP connector tool invocation against a lead for enrichment or lifecycle automation.",
+      "type": "object",
+      "properties": {
+        "executionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "connectorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "connectorName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "toolName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "lifecycleStage": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["WORKED", "FAILED"] },
+        "summary": { "type": "string", "maxLength": 1500 },
+        "extractedDataJson": { "type": "string", "maxLength": 10000 },
+        "durationMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "executionId", "ownerId", "leadId", "scopeId", "connectorId",
+        "connectorName", "toolName", "lifecycleStage", "status", "summary",
+        "extractedDataJson", "durationMs", "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/harvestScopes/{scopeId}": {
+      "schema": { "$ref": "#/entities/HarvestScope" },
+      "description": "Configured harvesting scopes per workspace operator."
+    },
+    "/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/LeadMaster" },
+      "description": "Canonical deduplicated target organizations."
+    },
+    "/leads/{leadId}/discoverySources/{sourceId}": {
+      "schema": { "$ref": "#/entities/LeadDiscoverySource" },
+      "description": "Discovery catalogue provenance entries per lead."
+    },
+    "/leads/{leadId}/crawlEvidence/{evidenceId}": {
+      "schema": { "$ref": "#/entities/CrawlEvidence" },
+      "description": "Forensic subpath crawl snapshots per lead."
+    },
+    "/leads/{leadId}/gateAudits/{auditId}": {
+      "schema": { "$ref": "#/entities/GateAudit" },
+      "description": "Gate qualification and model provenance records per lead."
+    },
+    "/leads/{leadId}/enrichments/{enrichmentId}": {
+      "schema": { "$ref": "#/entities/LeadEnrichment" },
+      "description": "Statutory registry and FX savings models per lead."
+    },
+    "/leads/{leadId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/LeadContact" },
+      "description": "Role-filtered executive and finance contacts per lead."
+    },
+    "/leads/{leadId}/mcpExecutions/{executionId}": {
+      "schema": { "$ref": "#/entities/LeadMcpExecution" },
+      "description": "MCP connector enrichment and lifecycle execution logs per lead."
+    },
+    "/pipelineRuns/{runId}": {
+      "schema": { "$ref": "#/entities/PipelineRun" },
+      "description": "Batch and manual run summary telemetry."
+    },
+    "/pipelineRuns/{runId}/auditEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/RunAuditEntry" },
+      "description": "Granular 7-sheet run audit trail records."
+    },
+    "/dailyConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/DailyConfig" },
+      "description": "Non-secret operator preferences and fallback model policy."
+    },
+    "/customSources/{sourceId}": {
+      "schema": { "$ref": "#/entities/CustomSource" },
+      "description": "Custom directory connectors per scope."
+    },
+    "/gateRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/GateRule" },
+      "description": "Scope-bound ICP, Gate, Exclusion, and Signal rules."
+    },
+    "/mcpConnectors/{connectorId}": {
+      "schema": { "$ref": "#/entities/McpConnector" },
+      "description": "Non-secret MCP server connectors bound to all scopes or a specific scope."
+    },
+    "/accessGrants/{emailId}": {
+      "schema": { "$ref": "#/entities/AccessGrant" },
+      "description": "Email-keyed RBAC grants controlling workspace scope view, run, download, and admin rights."
+    }
+  }
+}
