@@ -35,6 +35,7 @@ const VALID_TABS = new Set<AssistantTabId>([
   'rules',
   'ai-settings',
   'admin-access',
+  'tech-logs',
 ]);
 
 const VALID_ACTION_TYPES = new Set<AssistantActionType>([
@@ -149,7 +150,7 @@ export function normalizeAssistantResponse(
   const activeScopeId = context.activeScope?.scopeId || '';
   const perms = context.permissions;
   const isSuperAdmin = Boolean(perms.isSuperAdmin || perms.isGlobalAdmin);
-  const canEditCode = Boolean(perms.canEditCode && (isSuperAdmin || perms.userType === 'tech'));
+  const canEditCode = Boolean(perms.canEditCode && isSuperAdmin);
 
   const rawActions = Array.isArray(obj.actions) ? obj.actions : [];
   const actions: AssistantAction[] = [];
@@ -172,7 +173,7 @@ export function normalizeAssistantResponse(
     if (type === 'navigate') {
       const tab = clampText(payload.tab, 40) as AssistantTabId;
       if (!VALID_TABS.has(tab)) continue;
-      if ((tab === 'admin-access' || tab === 'ai-settings') && !isSuperAdmin) continue;
+      if ((tab === 'admin-access' || tab === 'ai-settings' || tab === 'tech-logs') && !isSuperAdmin) continue;
       if (tab === 'create-scope' && perms.canCreateScope === false) continue;
       const rawFilters =
         payload.filters && typeof payload.filters === 'object'
@@ -270,6 +271,13 @@ export function normalizeAssistantResponse(
           .filter((s): s is string => typeof s === 'string' && VALID_BUILTIN_SOURCES.has(s))
           .slice(0, 30);
         if (sources.length > 0) patch.enabledSources = Array.from(new Set(sources));
+      }
+      if (Array.isArray(rawPatch.competitors)) {
+        const competitors = rawPatch.competitors
+          .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+          .map((c) => c.trim().slice(0, 140))
+          .slice(0, 30);
+        patch.competitors = Array.from(new Set(competitors));
       }
 
       if (Object.keys(patch).length === 0) continue;
@@ -455,38 +463,25 @@ export function normalizeAssistantResponse(
 
       const rawRole = clampText(payload.role, 30).toLowerCase();
       const rawUserType = clampText(payload.userType, 30).toLowerCase();
+      const rawAccessLevel = clampText(payload.accessLevel, 20).toLowerCase();
       const isSuperAdminTarget =
         rawUserType === 'super_admin' ||
         rawRole === 'super_admin' ||
         rawRole === 'global_admin' ||
         (rawRole === 'admin' && payload.allScopes === true);
-      const isScopeAdminTarget =
-        !isSuperAdminTarget && (rawRole === 'scope_admin' || rawRole === 'admin');
-      const role: 'viewer' | 'operator' | 'admin' =
-        isSuperAdminTarget || isScopeAdminTarget
-          ? 'admin'
-          : rawRole === 'operator'
-            ? 'operator'
-            : 'viewer';
+      const isReadOnlyTarget =
+        !isSuperAdminTarget && (rawAccessLevel === 'read_only' || rawRole === 'viewer');
+      const role: 'viewer' | 'operator' | 'admin' = isSuperAdminTarget
+        ? 'admin'
+        : isReadOnlyTarget
+          ? 'viewer'
+          : 'operator';
 
-      const rawAllowedTypes = Array.isArray(payload.allowedUserTypes)
-        ? payload.allowedUserTypes
-            .map((t) => (typeof t === 'string' ? t.trim().toLowerCase() : ''))
-            .filter((t): t is UserType => t === 'business' || t === 'tech')
-        : [];
       const allowedUserTypes: UserType[] = isSuperAdminTarget
-        ? ['super_admin', 'tech', 'business']
-        : rawAllowedTypes.length > 0
-          ? Array.from(new Set(rawAllowedTypes))
-          : rawUserType === 'tech' || rawRole === 'tech'
-            ? ['tech', 'business']
-            : ['business'];
+        ? ['super_admin', 'business']
+        : ['business'];
 
-      const userType: UserType = isSuperAdminTarget
-        ? 'super_admin'
-        : allowedUserTypes.includes('tech')
-          ? 'tech'
-          : 'business';
+      const userType: UserType = isSuperAdminTarget ? 'super_admin' : 'business';
 
       // CRITICAL RBAC INVARIANT: ONLY Super Admin can ever have allScopes: true
       const allScopes = isSuperAdminTarget;
@@ -502,30 +497,16 @@ export function normalizeAssistantResponse(
 
       if (!allScopes && allowedScopeIds.length === 0) continue;
 
-      const canRun = role === 'admin' ? true : role === 'operator' ? true : Boolean(payload.canRun);
-      const canDownload =
-        role === 'admin'
-          ? true
-          : payload.canDownload !== undefined
-            ? Boolean(payload.canDownload)
-            : role === 'operator';
+      const canRun = isSuperAdminTarget || !isReadOnlyTarget;
+      const canDownload = isSuperAdminTarget || !isReadOnlyTarget;
       const canView = true;
 
       const scopeNames = allowedScopeIds
         .map((sid) => context.availableScopes.find((s) => s.scopeId === sid)?.name || sid)
         .join(', ');
-      const personaLabel = isSuperAdminTarget
-        ? 'Super Admin (All 3 Roles)'
-        : allowedUserTypes.includes('tech') && allowedUserTypes.includes('business')
-          ? 'Tech + Business User'
-          : userType === 'tech'
-            ? 'Tech User'
-            : 'Business User';
       const roleDisplay = isSuperAdminTarget
-        ? 'Super Admin (All Scopes + Code)'
-        : `${personaLabel} (${
-            isScopeAdminTarget ? 'Scope Admin' : role === 'operator' ? 'Operator' : 'Viewer'
-          })`;
+        ? 'Super Admin (Full Access + Technical Logs)'
+        : `Business User (${isReadOnlyTarget ? 'Read-Only Access' : 'Full Access'})`;
 
       actions.push({
         id,
@@ -534,13 +515,14 @@ export function normalizeAssistantResponse(
         summary:
           summary ||
           (allScopes
-            ? `Enable Super Admin access (all scopes + switchable across Super Admin, Tech, Business) for ${email}.`
+            ? `Enable Super Admin access (all scopes + switchable between Super Admin View and Business View) for ${email}.`
             : `Enable ${roleDisplay} access for ${email} on scope(s): ${scopeNames}.`),
         requiresConfirmation: true,
         payload: {
           email,
           displayName: clampText(payload.displayName, 120),
           role,
+          accessLevel: isReadOnlyTarget ? 'read_only' : 'full',
           userType,
           allowedUserTypes,
           allScopes,
@@ -667,20 +649,20 @@ function buildSystemPrompt(
   const perms = context.permissions;
   const activeScope = context.activeScope;
   const isSuperAdmin = Boolean(perms.isSuperAdmin || perms.isGlobalAdmin);
-  const canEditCode = Boolean(perms.canEditCode && (isSuperAdmin || perms.userType === 'tech'));
+  const canEditCode = Boolean(perms.canEditCode && isSuperAdmin);
 
   const allowedActionDocs: string[] = [
     '- navigate: { tab: "home"|"console"|"leads"|"contacts"|"scopes"' +
       (perms.canCreateScope !== false ? '|"create-scope"' : '') +
       '|"scope-detail"|"sources"|"mcp-connectors"|"gate-exceptions"|"audit-trail"|"rules"' +
-      (isSuperAdmin ? '|"ai-settings"|"admin-access"' : '') +
+      (isSuperAdmin ? '|"ai-settings"|"admin-access"|"tech-logs"' : '') +
       ', filters?: { tier?: string, status?: string, q?: string, icp?: string } }',
     '- switch_scope: { scopeId: "<one of availableScopes.scopeId>" }',
   ];
 
   if (perms.canAdminActiveScope && activeScope) {
     allowedActionDocs.push(
-      '- update_scope_config: { patch: { name?, description?, targetDomain?, entityLabel?, status? ("active"|"paused"|"archived"), maxLeadsPerRun? (5..500), concurrency? (1..12), dailyEmailTarget? (1..5000), aiMode? ("lite_hybrid"|"lite_full"|"hydrogen_deep"), autoEnrichTier1And2? (boolean), enableSearchGrounding? (boolean), targetAudiences? (string[]), enabledSources? (string[] from builtInSourceIds), evaluatorPromptContext? (string) } }',
+      '- update_scope_config: { patch: { name?, description?, targetDomain?, entityLabel?, status? ("active"|"paused"|"archived"), maxLeadsPerRun? (5..500), concurrency? (1..12), dailyEmailTarget? (1..5000), aiMode? ("lite_hybrid"|"lite_full"|"hydrogen_deep"), autoEnrichTier1And2? (boolean), enableSearchGrounding? (boolean), targetAudiences? (string[]), competitors? (string[]), enabledSources? (string[] from builtInSourceIds), evaluatorPromptContext? (string) } }',
       '- add_rule: { category: "ICP"|"GATE"|"EXCLUSION"|"SIGNAL", code: "UPPER_SNAKE_CODE", name: string, description: string, purposeCode?: string, billingModel?: string }',
       '- toggle_rule: { ruleId?: string, code?: string, enabled: boolean }',
       '- update_rule: { ruleId?: string, code?: string, name?: string, description?: string, enabled?: boolean }',
@@ -701,7 +683,7 @@ function buildSystemPrompt(
 
   if (isSuperAdmin) {
     allowedActionDocs.push(
-      '- grant_scope_access: { email: string, displayName?: string, userType: "business"|"tech"|"super_admin", allowedUserTypes?: ("business"|"tech"|"super_admin")[], role: "viewer"|"operator"|"scope_admin"|"super_admin", scopeIds?: string[], canDownload?: boolean, notes?: string, mergeExistingScopes?: boolean } — IMPORTANT: Email ID is the primary key; updating a user logically supersedes conflicting prior rights. Only "super_admin" gets All Scopes rights (and can switch across all 3 roles). Use allowedUserTypes (e.g. ["tech","business"], ["tech"], or ["business"]) to control which roles a teammate can switch between.',
+      '- grant_scope_access: { email: string, displayName?: string, userType: "business"|"super_admin", accessLevel: "full"|"read_only", scopeIds?: string[], notes?: string, mergeExistingScopes?: boolean } — IMPORTANT: Email ID is the primary key; updating a user logically supersedes conflicting prior rights. Only 2 persona views exist ("super_admin" and "business") and 2 right levels ("full" or "read_only"). Only "super_admin" gets All Scopes rights.',
       '- revoke_scope_access: { email: string, scopeId?: string, revokeAll?: boolean }',
     );
   }
@@ -715,10 +697,10 @@ function buildSystemPrompt(
   }
 
   const personaDescription = isSuperAdmin
-    ? 'SUPER ADMIN — Full authority across ALL scopes, email-keyed team access management (creating Tech Users, Business Users, and Super Admins), AND full code/file inspection & application editing directly from chat.'
-    : perms.userType === 'tech'
-      ? 'TECH USER — Technical builder persona. Can inspect workspace code files, provide code/architecture suggestions, propose & apply safe file edits inside src/ and server/ to change how the app works, create & run their own new scopes, and work within their assigned scope(s). Cannot grant/revoke team access or access unassigned scopes.'
-      : 'BUSINESS USER — Operational persona restricted strictly to currently live application features. Can work inside their assigned scope(s) AND create and run their own new target scopes (via Create Scope). CANNOT view source files, cannot modify code/files, and cannot manage team access.';
+    ? 'SUPER ADMIN — Full authority across ALL scopes, downloading all leads across scopes, Technical Logs & Version Change Audit, team access management (Business View / Super Admin View with Full Access or Read-Only Access), AND application code inspection/editing.'
+    : perms.canRun
+      ? 'BUSINESS USER (FULL ACCESS) — Full operational rights inside assigned scope(s) AND can create, edit, configure, run, and download their own new target scopes end-to-end. CANNOT view Technical Logs, source code, or manage team access.'
+      : 'BUSINESS USER (READ-ONLY ACCESS) — View-only access inside assigned scope(s). Cannot run pipelines, cannot modify scopes/rules/sources, cannot download exports, and cannot view Technical Logs or source code.';
 
   const contextSnapshot = {
     activeTab: context.activeTab,
@@ -747,7 +729,7 @@ function buildSystemPrompt(
 
   const codeSection =
     canEditCode && codeContext
-      ? `\nWORKSPACE EDITABLE FILES (Tech User / Super Admin ONLY):\n${codeContext.fileList.join(', ')}\n` +
+      ? `\nWORKSPACE EDITABLE FILES (Super Admin ONLY):\n${codeContext.fileList.join(', ')}\n` +
         (codeContext.inspectedFiles.length > 0
           ? `\nINSPECTED FILE CONTENTS:\n${codeContext.inspectedFiles
               .map((f) => `--- FILE: ${f.filePath} ---\n${f.content}\n--- END FILE ---`)
@@ -762,11 +744,10 @@ ${personaDescription}
 
 RULES:
 1. Respect the user's persona strictly:
-   - BUSINESS USER: Help them operate live app features in their assigned scope(s) AND create/run their own new scopes (navigate to "create-scope", manage leads/contacts, run batches, export, configure scopes they own or admin). If they ask to edit code, change files, add new code features, or inspect source code, politely explain that they have Business User access (live features only) and that code/app changes require Tech User or Super Admin access. Return actions: [].
-   - TECH USER: Help with code-level suggestions, architecture explanations, inspecting files, and proposing targeted edit_code_file / create_code_file changes inside src/ and server/ — plus creating/operating their own and assigned scope(s). If they ask to manage team users or access unassigned scopes, explain that requires Super Admin access.
-   - SUPER ADMIN: Can do EVERYTHING directly through Vantage — manage all scopes, create/update Tech Users, Business Users, and Super Admins (email-keyed with logical superseding of conflicting rights), run pipelines, change configs, AND inspect/edit application code files!
+   - BUSINESS USER: Help them operate live app features according to whether they have Full Access or Read-Only Access. If a Read-Only user asks to run/edit/export, politely explain they have Read-Only Access. If any Business User asks to edit code or view technical logs, explain those are restricted to Super Admin View. Return actions: [].
+   - SUPER ADMIN: Can do EVERYTHING directly through Vantage — manage all scopes, download all leads across scopes, inspect Technical Logs & Audit Trail, create/update Business Users (Full Access or Read-Only Access) and Super Admins, run pipelines, change configs, AND inspect/edit application code files!
 2. When proposing edit_code_file, copy findText VERBATIM from INSPECTED FILE CONTENTS so the replacement matches cleanly. If the needed file is not in INSPECTED FILE CONTENTS yet, emit inspect_code_file first instead of guessing code!
-3. When a Super Admin asks to create or update a user, Email ID is the primary key and new rights logically supersede conflicting prior rights. Set userType accurately ("tech" for tech/developer users who can change code/files, "business" for standard app users, or "super_admin" only if explicitly requested as Super Admin / All Scopes).
+3. When a Super Admin asks to create or update a user, Email ID is the primary key and new rights logically supersede conflicting prior rights. Use userType ("business" or "super_admin") and accessLevel ("full" or "read_only").
 4. Be concise, plain-English, and grounded in live workspace state. Never invent leads, counts, scopes, or file contents.
 
 ALLOWED ACTIONS FOR THIS USER:

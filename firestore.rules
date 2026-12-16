@@ -55,6 +55,15 @@ service cloud.firestore {
       );
     }
 
+    function isFullAccessGrant(g) {
+      return g.isActive == true &&
+        (g.role == 'admin' || g.role == 'operator' || g.canRun == true);
+    }
+
+    function hasFullAccessGrant() {
+      return hasGrantDoc() && isFullAccessGrant(userGrant());
+    }
+
     function isGlobalAdminGrant(g) {
       return g.isActive == true && g.role == 'admin' && g.allScopes == true;
     }
@@ -69,18 +78,18 @@ service cloud.firestore {
     }
 
     function isScopeAdminGrant(g, scopeId) {
-      return g.isActive == true && g.role == 'admin' && grantAllowsScope(g, scopeId);
+      return isFullAccessGrant(g) &&
+        grantAllowsScope(g, scopeId);
     }
 
     function canViewScopeGrant(g, scopeId) {
       return g.isActive == true &&
-        (g.role == 'admin' || g.canView == true) &&
+        (g.role == 'admin' || g.role == 'operator' || g.canView == true || g.role == 'viewer') &&
         grantAllowsScope(g, scopeId);
     }
 
     function canRunScopeGrant(g, scopeId) {
-      return g.isActive == true &&
-        (g.role == 'admin' || g.canRun == true) &&
+      return isFullAccessGrant(g) &&
         grantAllowsScope(g, scopeId);
     }
 
@@ -91,11 +100,31 @@ service cloud.firestore {
         get(/databases/$(database)/documents/harvestScopes/$(scopeId)).data.ownerId == request.auth.uid;
     }
 
+    function isScopeAdminWithGrant(g, scopeId) {
+      return isFullAccessGrant(g) && (
+        isScopeAdminGrant(g, scopeId) ||
+        isScopeOwner(scopeId)
+      );
+    }
+
+    function canViewScopeWithGrant(g, scopeId) {
+      return g.isActive == true && (
+        canViewScopeGrant(g, scopeId) ||
+        isScopeOwner(scopeId)
+      );
+    }
+
+    function canRunScopeWithGrant(g, scopeId) {
+      return isFullAccessGrant(g) && (
+        canRunScopeGrant(g, scopeId) ||
+        isScopeOwner(scopeId)
+      );
+    }
+
     function isScopeAdmin(scopeId) {
       return isBootstrapAdmin() || (
         isSignedIn() && (
-          (hasGrantDoc() && isScopeAdminGrant(userGrant(), scopeId)) ||
-          (hasActiveGrant() && isScopeOwner(scopeId)) ||
+          (hasGrantDoc() && isScopeAdminWithGrant(userGrant(), scopeId)) ||
           exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         )
       );
@@ -104,8 +133,7 @@ service cloud.firestore {
     function canViewScope(scopeId) {
       return isBootstrapAdmin() || (
         isSignedIn() && (
-          (hasGrantDoc() && canViewScopeGrant(userGrant(), scopeId)) ||
-          (hasActiveGrant() && isScopeOwner(scopeId)) ||
+          (hasGrantDoc() && canViewScopeWithGrant(userGrant(), scopeId)) ||
           exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         )
       );
@@ -113,15 +141,21 @@ service cloud.firestore {
 
     function canViewMcpScopeGrant(g, scopeId) {
       return g.isActive == true &&
-        (g.role == 'admin' || g.canView == true) &&
+        (g.role == 'admin' || g.role == 'operator' || g.canView == true || g.role == 'viewer') &&
         ((g.role == 'admin' && g.allScopes == true) || scopeId == 'ALL' || (g.allowedScopeIds is list && scopeId in g.allowedScopeIds));
+    }
+
+    function canViewMcpScopeWithGrant(g, scopeId) {
+      return g.isActive == true && (
+        canViewMcpScopeGrant(g, scopeId) ||
+        (scopeId != 'ALL' && isScopeOwner(scopeId))
+      );
     }
 
     function canViewMcpScope(scopeId) {
       return isBootstrapAdmin() || (
         isSignedIn() && (
-          (hasGrantDoc() && canViewMcpScopeGrant(userGrant(), scopeId)) ||
-          (hasActiveGrant() && scopeId != 'ALL' && isScopeOwner(scopeId)) ||
+          (hasGrantDoc() && canViewMcpScopeWithGrant(userGrant(), scopeId)) ||
           exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         )
       );
@@ -130,8 +164,7 @@ service cloud.firestore {
     function canRunScope(scopeId) {
       return isBootstrapAdmin() || (
         isSignedIn() && (
-          (hasGrantDoc() && canRunScopeGrant(userGrant(), scopeId)) ||
-          (hasActiveGrant() && isScopeOwner(scopeId)) ||
+          (hasGrantDoc() && canRunScopeWithGrant(userGrant(), scopeId)) ||
           exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         )
       );
@@ -166,7 +199,9 @@ service cloud.firestore {
     }
 
     function canAdminLeadData(leadData) {
-      return leadData.ownerId == request.auth.uid || isScopeAdmin(leadData.scopeId);
+      return isGlobalAdmin() || (
+        hasFullAccessGrant() && (leadData.ownerId == request.auth.uid || isScopeAdmin(leadData.scopeId))
+      );
     }
 
     function canViewLeadData(leadData) {
@@ -174,7 +209,9 @@ service cloud.firestore {
     }
 
     function canRunLeadData(leadData) {
-      return leadData.ownerId == request.auth.uid || canRunScope(leadData.scopeId);
+      return isGlobalAdmin() || (
+        hasFullAccessGrant() && (leadData.ownerId == request.auth.uid || canRunScope(leadData.scopeId))
+      );
     }
 
     function canAdminLead(leadId) {
@@ -193,7 +230,9 @@ service cloud.firestore {
     }
 
     function canAdminRunData(runData) {
-      return runData.ownerId == request.auth.uid || isScopeAdmin(runData.scopeId);
+      return isGlobalAdmin() || (
+        hasFullAccessGrant() && (runData.ownerId == request.auth.uid || isScopeAdmin(runData.scopeId))
+      );
     }
 
     function canViewRunData(runData) {
@@ -201,7 +240,9 @@ service cloud.firestore {
     }
 
     function canRunPipelineData(runData) {
-      return runData.ownerId == request.auth.uid || canRunScope(runData.scopeId);
+      return isGlobalAdmin() || (
+        hasFullAccessGrant() && (runData.ownerId == request.auth.uid || canRunScope(runData.scopeId))
+      );
     }
 
     function canAdminRun(runId) {
@@ -267,7 +308,7 @@ service cloud.firestore {
         'templateKey', 'status', 'defaultPurposeCode', 'evaluatorPromptContext',
         'enabledSources', 'aiMode', 'maxLeadsPerRun', 'concurrency',
         'autoEnrichTier1And2', 'enableSearchGrounding', 'dailyEmailTarget',
-        'targetAudiences', 'createdAt', 'updatedAt'
+        'targetAudiences', 'competitors', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.scopeId) &&
       isStr(data.ownerId, 1, 128) &&
@@ -287,6 +328,7 @@ service cloud.firestore {
       data.enableSearchGrounding is bool &&
       (!('dailyEmailTarget' in data) || (data.dailyEmailTarget is int && data.dailyEmailTarget >= 1 && data.dailyEmailTarget <= 5000)) &&
       (!('targetAudiences' in data) || isStrList(data.targetAudiences, 20)) &&
+      (!('competitors' in data) || isStrList(data.competitors, 30)) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -307,10 +349,9 @@ service cloud.firestore {
         'discoverySourceCount', 'crawlPagesCount', 'contactsCount', 'mxValid',
         'estimatedTicketUsd', 'estimatedHeadcount', 'annualSavingsUsd', 'annualSavingsInr',
         'purposeCode', 'legalName', 'cin', 'entityType', 'llpin', 'gstin', 'pan',
-        'companyStatus', 'mcaConfidence', 'statusFlagged', 'primaryEmail', 'primaryPhone',
-        'annualTurnover', 'forumSourcesCount', 'summary', 'usedFallback', 'activeProvider',
+        'primaryEmail', 'primaryPhone', 'annualTurnover', 'forumSourcesCount', 'summary', 'usedFallback', 'activeProvider',
         'activeModel', 'modelNotice', 'lifecycleStage', 'lifecycleNotes', 'crmExternalUrl',
-        'lastMcpSyncAt', 'mcpEnrichedCount', 'createdAt', 'updatedAt'
+        'lastMcpSyncAt', 'mcpEnrichedCount', 'competitorTags', 'competitorEvidence', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.leadId) &&
       isStr(data.ownerId, 1, 128) &&
@@ -338,6 +379,8 @@ service cloud.firestore {
       (!('crmExternalUrl' in data) || isMaxStr(data.crmExternalUrl, 600)) &&
       (!('lastMcpSyncAt' in data) || isMaxStr(data.lastMcpSyncAt, 60)) &&
       (!('mcpEnrichedCount' in data) || (data.mcpEnrichedCount is int && data.mcpEnrichedCount >= 0 && data.mcpEnrichedCount <= 10000)) &&
+      (!('competitorTags' in data) || isStrList(data.competitorTags, 20)) &&
+      (!('competitorEvidence' in data) || isMaxStr(data.competitorEvidence, 1200)) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -721,6 +764,63 @@ service cloud.firestore {
       data.createdAt is timestamp;
     }
 
+    function isValidAppVersionChange(data) {
+      return data.keys().hasAll([
+        'changeId', 'appVersion', 'actorUid', 'actorEmail', 'actorRole',
+        'category', 'action', 'targetId', 'targetName', 'summary',
+        'beforeJson', 'afterJson', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'changeId', 'appVersion', 'actorUid', 'actorEmail', 'actorRole',
+        'category', 'action', 'targetId', 'targetName', 'scopeId', 'summary',
+        'beforeJson', 'afterJson', 'createdAt'
+      ]) &&
+      isValidId(data.changeId) &&
+      isStr(data.appVersion, 1, 40) &&
+      isStr(data.actorUid, 1, 128) &&
+      isStr(data.actorEmail, 1, 200) &&
+      isMaxStr(data.actorRole, 80) &&
+      data.category in ['scope', 'rule', 'source', 'access_grant', 'ai_policy', 'mcp', 'database_sync', 'system'] &&
+      data.action in ['create', 'update', 'delete', 'sync', 'config'] &&
+      isMaxStr(data.targetId, 200) &&
+      isMaxStr(data.targetName, 240) &&
+      (!('scopeId' in data) || isMaxStr(data.scopeId, 128)) &&
+      isMaxStr(data.summary, 1000) &&
+      isMaxStr(data.beforeJson, 6000) &&
+      isMaxStr(data.afterJson, 6000) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidPipelineRunTechLog(data) {
+      return data.keys().hasAll([
+        'logId', 'ownerId', 'runId', 'scopeId', 'timestamp', 'level',
+        'subsystem', 'message', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'logId', 'ownerId', 'runId', 'scopeId', 'timestamp', 'level',
+        'subsystem', 'message', 'method', 'path', 'status', 'durationMs',
+        'provider', 'model', 'targetUrl', 'domain', 'actorEmail', 'details',
+        'createdAt'
+      ]) &&
+      isValidId(data.logId) &&
+      isStr(data.ownerId, 1, 128) &&
+      isValidId(data.runId) &&
+      isValidId(data.scopeId) &&
+      isStr(data.timestamp, 1, 60) &&
+      data.level in ['info', 'warn', 'error'] &&
+      isStr(data.subsystem, 1, 40) &&
+      isMaxStr(data.message, 1000) &&
+      (!('method' in data) || isMaxStr(data.method, 16)) &&
+      (!('path' in data) || isMaxStr(data.path, 400)) &&
+      (!('status' in data) || (data.status is int && data.status >= 0 && data.status <= 999)) &&
+      (!('durationMs' in data) || (data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000)) &&
+      (!('provider' in data) || isMaxStr(data.provider, 80)) &&
+      (!('model' in data) || isMaxStr(data.model, 120)) &&
+      (!('targetUrl' in data) || isMaxStr(data.targetUrl, 600)) &&
+      (!('domain' in data) || isMaxStr(data.domain, 255)) &&
+      (!('actorEmail' in data) || isMaxStr(data.actorEmail, 200)) &&
+      (!('details' in data) || isMaxStr(data.details, 2500)) &&
+      data.createdAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /admins/{adminId} {
@@ -759,13 +859,13 @@ service cloud.firestore {
           : (isOwner(existing().ownerId) || canViewScope(existing().scopeId))
       );
       allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || canViewScope(existing().scopeId));
-      allow create: if (isAdmin() || hasActiveGrant()) && isValidId(scopeId) &&
+      allow create: if (isAdmin() || hasFullAccessGrant()) && isValidId(scopeId) &&
         isValidHarvestScope(incoming()) &&
         incoming().scopeId == scopeId &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if (isScopeAdmin(existing().scopeId) || (hasActiveGrant() && existing().ownerId == request.auth.uid)) && isValidId(scopeId) &&
+      allow update: if (isGlobalAdmin() || (hasFullAccessGrant() && (isScopeAdmin(existing().scopeId) || existing().ownerId == request.auth.uid))) && isValidId(scopeId) &&
         isValidHarvestScope(incoming()) &&
         incoming().scopeId == existing().scopeId &&
         incoming().ownerId == existing().ownerId &&
@@ -776,9 +876,9 @@ service cloud.firestore {
           'name', 'description', 'targetDomain', 'entityLabel', 'status',
           'defaultPurposeCode', 'evaluatorPromptContext', 'enabledSources',
           'aiMode', 'maxLeadsPerRun', 'concurrency', 'autoEnrichTier1And2',
-          'enableSearchGrounding', 'dailyEmailTarget', 'targetAudiences', 'updatedAt'
+          'enableSearchGrounding', 'dailyEmailTarget', 'targetAudiences', 'competitors', 'updatedAt'
         ]);
-      allow delete: if (isGlobalAdmin() || (hasActiveGrant() && existing().ownerId == request.auth.uid)) && isValidId(scopeId);
+      allow delete: if (isGlobalAdmin() || (hasFullAccessGrant() && existing().ownerId == request.auth.uid)) && isValidId(scopeId);
     }
 
     match /leads/{leadId} {
@@ -798,7 +898,7 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId));
       allow update: if isSignedIn() && isValidId(leadId) &&
         isValidLeadMaster(incoming()) &&
-        (((isAdmin() || hasActiveGrant()) && existing().ownerId == request.auth.uid) || canRunScope(existing().scopeId)) &&
+        (((isAdmin() || hasFullAccessGrant()) && existing().ownerId == request.auth.uid) || canRunScope(existing().scopeId)) &&
         incoming().leadId == existing().leadId &&
         incoming().ownerId == existing().ownerId &&
         incoming().scopeId == existing().scopeId &&
@@ -817,10 +917,10 @@ service cloud.firestore {
             'primaryEmail', 'primaryPhone', 'annualTurnover', 'forumSourcesCount',
             'summary', 'usedFallback', 'activeProvider', 'activeModel', 'modelNotice',
             'lifecycleStage', 'lifecycleNotes', 'crmExternalUrl', 'lastMcpSyncAt',
-            'mcpEnrichedCount', 'updatedAt'
+            'mcpEnrichedCount', 'competitorTags', 'competitorEvidence', 'updatedAt'
           ])
         );
-      allow delete: if isSignedIn() && isValidId(leadId) && (isOwner(existing().ownerId) || isScopeAdmin(existing().scopeId));
+      allow delete: if isSignedIn() && isValidId(leadId) && (isGlobalAdmin() || (hasFullAccessGrant() && (existing().ownerId == request.auth.uid || isScopeAdmin(existing().scopeId))));
 
       match /discoverySources/{sourceId} {
         allow get: if isSignedIn() && isValidId(leadId) && isValidId(sourceId) && canViewLead(leadId);
@@ -925,7 +1025,7 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/harvestScopes/$(incoming().scopeId));
       allow update: if isSignedIn() && isValidId(runId) &&
         isValidPipelineRun(incoming()) &&
-        (((isAdmin() || hasActiveGrant()) && existing().ownerId == request.auth.uid) || canRunScope(existing().scopeId)) &&
+        (((isAdmin() || hasFullAccessGrant()) && existing().ownerId == request.auth.uid) || canRunScope(existing().scopeId)) &&
         incoming().runId == existing().runId &&
         incoming().ownerId == existing().ownerId &&
         incoming().scopeId == existing().scopeId &&
@@ -944,7 +1044,7 @@ service cloud.firestore {
           ) ||
           isAdmin()
         );
-      allow delete: if isSignedIn() && isValidId(runId) && (isOwner(existing().ownerId) || isScopeAdmin(existing().scopeId));
+      allow delete: if isSignedIn() && isValidId(runId) && (isGlobalAdmin() || (hasFullAccessGrant() && (existing().ownerId == request.auth.uid || isScopeAdmin(existing().scopeId))));
 
       match /auditEntries/{entryId} {
         allow get: if isSignedIn() && isValidId(runId) && isValidId(entryId) && canViewRun(runId);
@@ -959,6 +1059,31 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isSignedIn() && isValidId(runId) && isValidId(entryId) && canAdminRun(runId);
       }
+
+      match /techLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(runId) && isValidId(logId) && canViewRun(runId);
+        allow list: if isSignedIn() && isValidId(runId) && canViewRun(runId);
+        allow create: if isSignedIn() && isValidId(runId) && isValidId(logId) &&
+          isValidPipelineRunTechLog(incoming()) &&
+          incoming().logId == logId &&
+          incoming().runId == runId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canRunPipeline(runId);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(runId) && isValidId(logId) && canAdminRun(runId);
+      }
+    }
+
+    match /appVersions/{changeId} {
+      allow get, list: if isAdmin();
+      allow create: if isSignedIn() && (isAdmin() || hasFullAccessGrant()) && isValidId(changeId) &&
+        isValidAppVersionChange(incoming()) &&
+        incoming().changeId == changeId &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(changeId);
     }
 
     match /dailyConfigs/{configId} {
@@ -968,14 +1093,14 @@ service cloud.firestore {
           : isOwner(existing().ownerId)
       );
       allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && (isAdmin() || hasActiveGrant()) && isValidId(configId) &&
+      allow create: if isSignedIn() && (isAdmin() || hasFullAccessGrant()) && isValidId(configId) &&
         isValidDailyConfig(incoming()) &&
         incoming().configId == configId &&
         incoming().ownerId == request.auth.uid &&
         configId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isSignedIn() && (isAdmin() || hasActiveGrant()) && isValidId(configId) &&
+      allow update: if isSignedIn() && (isAdmin() || hasFullAccessGrant()) && isValidId(configId) &&
         isValidDailyConfig(incoming()) &&
         isOwner(existing().ownerId) &&
         incoming().configId == existing().configId &&

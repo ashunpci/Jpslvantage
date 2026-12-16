@@ -135,7 +135,6 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
   const perms = context.permissions;
   const activeScope = context.activeScope;
   const isSuperAdmin = Boolean(perms.isSuperAdmin || perms.isGlobalAdmin);
-  const isTechUser = !isSuperAdmin && perms.userType === 'tech';
 
   const quickPrompts = useMemo(() => {
     const prompts: string[] = [];
@@ -143,20 +142,11 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
       if (activeScope) {
         prompts.push(`Summarize "${activeScope.name}" config, rules, and lead pipeline`);
         prompts.push(
-          `Create a Tech User dev@company.com with Operator access on "${activeScope.name}"`,
+          `Grant Full Access to ops@company.com on "${activeScope.name}"`,
         );
       }
-      prompts.push('Inspect src/components/HomeView.tsx and suggest UI or code improvements');
+      prompts.push('Inspect technical logs and recent application version changes');
       prompts.push('Update daily email target to 100 and max leads per run to 150');
-    } else if (isTechUser) {
-      prompts.push('Inspect src/components/HomeView.tsx and explain how this screen works');
-      prompts.push('Suggest code improvements to make lead filtering faster in LeadMasterView.tsx');
-      if (activeScope) {
-        prompts.push(`Summarize "${activeScope.name}" config and current lead metrics`);
-      }
-      if (perms.canRun && activeScope) {
-        prompts.push('Run a daily lead discovery batch for this scope');
-      }
     } else {
       // Business User — live app features + own created scopes
       if (activeScope) {
@@ -179,7 +169,7 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
       }
     }
     return prompts.slice(0, 4);
-  }, [activeScope, perms, isSuperAdmin, isTechUser, context.availableScopes.length]);
+  }, [activeScope, perms, isSuperAdmin, context.availableScopes.length]);
 
   useEffect(() => {
     if (isOpen) {
@@ -380,21 +370,14 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
         label: 'Super Admin',
         icon: Crown,
         cls: 'bg-[#5A189A]/10 border-[#5A189A]/30 text-[#5A189A]',
-        subtitle: 'All Scopes · Access Control · Code & Config',
+        subtitle: 'All Scopes · Access Control · Tech Logs & Version Audit',
       }
-    : isTechUser
-      ? {
-          label: 'Tech User',
-          icon: Code2,
-          cls: 'bg-indigo-50 border-indigo-200 text-indigo-800',
-          subtitle: 'Code & File Edits · Assigned Scopes',
-        }
-      : {
-          label: 'Business User',
-          icon: Briefcase,
-          cls: 'bg-slate-100 border-slate-200 text-slate-700',
-          subtitle: 'Live App · Assigned & Own Scopes',
-        };
+    : {
+        label: 'Business User',
+        icon: Briefcase,
+        cls: 'bg-slate-100 border-slate-200 text-slate-700',
+        subtitle: 'Assigned & Own Scopes',
+      };
 
   const PersonaIcon = personaBadge.icon;
 
@@ -475,33 +458,29 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
                   Working as
                 </span>
                 <div className="inline-flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
-                  {availableUserTypes.map((roleOpt) => {
-                    const active = perms.userType === roleOpt;
-                    const label =
-                      roleOpt === 'super_admin'
-                        ? 'Super Admin'
-                        : roleOpt === 'tech'
-                          ? 'Tech User'
-                          : 'Business User';
-                    return (
-                      <button
-                        key={roleOpt}
-                        type="button"
-                        onClick={() => onSwitchUserType(roleOpt)}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
-                          active
-                            ? roleOpt === 'super_admin'
-                              ? 'bg-[#5A189A] text-white shadow-xs'
-                              : roleOpt === 'tech'
-                                ? 'bg-indigo-600 text-white shadow-xs'
+                  {availableUserTypes
+                    .filter((r) => r === 'super_admin' || r === 'business')
+                    .map((roleOpt) => {
+                      const active = perms.userType === roleOpt;
+                      const label =
+                        roleOpt === 'super_admin' ? 'Super Admin View' : 'Business View';
+                      return (
+                        <button
+                          key={roleOpt}
+                          type="button"
+                          onClick={() => onSwitchUserType(roleOpt)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
+                            active
+                              ? roleOpt === 'super_admin'
+                                ? 'bg-[#5A189A] text-white shadow-xs'
                                 : 'bg-slate-800 text-white shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
             )}
@@ -536,17 +515,13 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
                       <span>
                         {isSuperAdmin
                           ? 'Vantage — Full Control (Super Admin)'
-                          : isTechUser
-                            ? 'Vantage — Code & Scope Builder (Tech User)'
-                            : 'Vantage — Live Scope Assistant (Business User)'}
+                          : 'Vantage — Scope Assistant (Business View)'}
                       </span>
                     </div>
                     <p className="text-xs text-slate-600 leading-relaxed">
                       {isSuperAdmin
-                        ? 'Operate everything directly with Vantage: configure any scope, manage rules & sources, launch lead batches, manage email-keyed user access, and inspect or edit application source files safely.'
-                        : isTechUser
-                          ? 'Inspect project files, get architecture and code suggestions, propose & apply safe changes to how the app works (with diff preview and 1-click revert), and create or operate scopes.'
-                          : 'Interact with live features in your assigned scopes and add or run your own new scopes: summarize scope health, filter or export leads, launch discovery batches, and adjust owned scope settings.'}
+                        ? 'Operate everything directly with Vantage: configure any scope, manage rules & sources, launch lead batches, manage email-keyed user access, and inspect observability logs.'
+                        : 'Interact with live features in your assigned scopes and add or run your own new scopes: summarize scope health, filter or export leads, launch discovery batches, and adjust owned scope settings.'}
                     </p>
                   </div>
 
@@ -843,11 +818,9 @@ export const ScopeAssistantDrawer: React.FC<ScopeAssistantDrawerProps> = ({
                   placeholder={
                     isSuperAdmin
                       ? 'Ask Vantage to configure scopes, manage users, or edit code...'
-                      : isTechUser
-                        ? 'Ask Vantage about code, files, or scope changes...'
-                        : activeScope
-                          ? `Ask Vantage about "${activeScope.name}" or create a new scope...`
-                          : 'Ask Vantage...'
+                      : activeScope
+                        ? `Ask Vantage about "${activeScope.name}" or create a new scope...`
+                        : 'Ask Vantage...'
                   }
                   disabled={sending}
                   className="flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#5A189A] focus:outline-none disabled:bg-slate-50"

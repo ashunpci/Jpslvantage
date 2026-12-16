@@ -1,4 +1,4 @@
-import { Pause, Play, Plus, Trash2 } from 'lucide-react';
+import { Database, Download, Loader2, Pause, Play, Plus, Swords, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { toDateSafe } from '../lib/firestoreStore.ts';
 import type {
@@ -25,6 +25,7 @@ interface ScopesViewProps {
   canRun?: boolean;
   canRunScope?: (scopeId: string) => boolean;
   canCreateScope?: boolean;
+  canDownload?: boolean;
   isAdmin?: boolean;
   canManageScope?: (scopeId: string) => boolean;
   canDeleteScope?: (scopeId: string) => boolean;
@@ -36,6 +37,8 @@ interface ScopesViewProps {
   onToggleStatus: (scope: HarvestScopeRecord) => Promise<void>;
   onDeleteScope: (scope: HarvestScopeRecord) => Promise<void>;
   onRunScope: (scope: HarvestScopeRecord) => void;
+  onDownloadAllScopes?: () => Promise<void>;
+  onSyncDatabases?: () => Promise<void>;
 }
 
 export function ScopesView({
@@ -51,6 +54,7 @@ export function ScopesView({
   canRun = true,
   canRunScope,
   canCreateScope,
+  canDownload = true,
   isAdmin = true,
   canManageScope,
   canDeleteScope,
@@ -62,9 +66,13 @@ export function ScopesView({
   onToggleStatus,
   onDeleteScope,
   onRunScope,
+  onDownloadAllScopes,
+  onSyncDatabases,
 }: ScopesViewProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyScopeId, setBusyScopeId] = useState<string | null>(null);
+  const [exportingAll, setExportingAll] = useState(false);
+  const [syncingDb, setSyncingDb] = useState(false);
 
   const filtered = scopes.filter((s) => {
     if (filters.status && s.status !== filters.status) return false;
@@ -86,23 +94,71 @@ export function ScopesView({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
-        <div>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3 sm:gap-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">Harvest Scopes</h1>
           <p className="text-xs sm:text-sm text-[#5C6470]">
             Manage isolated vertical workspaces, toggle active execution status, or launch scoped harvesting batches.
           </p>
         </div>
-        {(canCreateScope ?? isAdmin) && (
-          <button
-            type="button"
-            onClick={() => onNavigate('create-scope')}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 text-sm font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Create New Scope
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isAdmin && onSyncDatabases && (
+            <button
+              type="button"
+              disabled={syncingDb}
+              onClick={async () => {
+                if (syncingDb) return;
+                setSyncingDb(true);
+                try {
+                  await onSyncDatabases();
+                } finally {
+                  setSyncingDb(false);
+                }
+              }}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium border border-[#E5E7EB] bg-white text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-60 whitespace-nowrap"
+            >
+              {syncingDb ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5A189A]" />
+              ) : (
+                <Database className="w-3.5 h-3.5 text-[#5A189A]" />
+              )}
+              {syncingDb ? 'Syncing...' : 'Sync Databases'}
+            </button>
+          )}
+          {isAdmin && canDownload && onDownloadAllScopes && leads.length > 0 && (
+            <button
+              type="button"
+              disabled={exportingAll}
+              onClick={async () => {
+                if (exportingAll) return;
+                setExportingAll(true);
+                try {
+                  await onDownloadAllScopes();
+                } finally {
+                  setExportingAll(false);
+                }
+              }}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#1A1A1A] text-white rounded-md hover:bg-[#333333] disabled:opacity-60 whitespace-nowrap"
+            >
+              {exportingAll ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              {exportingAll ? 'Exporting...' : `Download All Scopes (${leads.length})`}
+            </button>
+          )}
+          {(canCreateScope ?? isAdmin) && (
+            <button
+              type="button"
+              onClick={() => onNavigate('create-scope')}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Create New Scope
+            </button>
+          )}
+        </div>
       </div>
 
       <SharedFilterBar
@@ -150,22 +206,22 @@ export function ScopesView({
                   <button
                     type="button"
                     onClick={() => onNavigate('scope-detail', { scopeId: scope.scopeId })}
-                    className="text-left group"
+                    className="text-left group min-w-0 flex-1"
                   >
-                    <h2 className="text-base font-semibold text-[#1A1A1A] group-hover:text-[#5A189A] transition-colors flex flex-wrap items-center gap-2">
-                      <span>{scope.name}</span>
+                    <h2 className="text-base font-semibold text-[#1A1A1A] group-hover:text-[#5A189A] transition-colors flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                      <span className="truncate">{scope.name}</span>
                       {isSelectedScope && (
-                        <span className="text-[11px] font-semibold text-[#5A189A]">
+                        <span className="text-[11px] font-semibold text-[#5A189A] shrink-0">
                           · Active View
                         </span>
                       )}
                     </h2>
-                    <p className="text-xs text-[#5C6470] mt-0.5">
+                    <p className="text-xs text-[#5C6470] mt-0.5 truncate">
                       {scope.targetDomain} · {scope.templateKey}
                     </p>
                   </button>
                   <span
-                    className={`text-xs font-mono font-medium shrink-0 ${
+                    className={`text-xs font-medium shrink-0 ${
                       scope.status === 'active'
                         ? 'text-[#16A34A]'
                         : scope.status === 'paused'
@@ -173,13 +229,19 @@ export function ScopesView({
                           : 'text-[#5C6470]'
                     }`}
                   >
-                    {scope.status.toUpperCase()}
+                    {scope.status.charAt(0).toUpperCase() + scope.status.slice(1)}
                   </span>
                 </div>
                 <p className="text-xs text-[#5C6470] line-clamp-2">{scope.description}</p>
+                {scope.competitors && scope.competitors.length > 0 && (
+                  <div className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium bg-[#F7F2FC] text-[#5A189A] border border-[#5A189A]/20 rounded">
+                    <Swords className="w-3 h-3 shrink-0" />
+                    {scope.competitors.length} competitor{scope.competitors.length === 1 ? '' : 's'} tracked for clientele overlap
+                  </div>
+                )}
               </div>
 
-              <div className="grid grid-cols-4 gap-2 py-3 border-y border-[#F0F1F4] text-center">
+              <div className="grid grid-cols-4 divide-x divide-[#F0F1F4] py-3 border-y border-[#F0F1F4] text-center">
                 <button
                   type="button"
                   onClick={() => onNavigate('leads', { scopeId: scope.scopeId })}
@@ -228,7 +290,7 @@ export function ScopesView({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   {onSelectScope && !isSelectedScope && (
                     <button
                       type="button"

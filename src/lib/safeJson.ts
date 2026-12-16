@@ -1,4 +1,9 @@
-import { getStoredPersonalKey } from '../shared/keyFormats.ts';
+import { getStoredPersonalKey, getStoredPrimaryApiKey } from '../shared/keyFormats.ts';
+import {
+  getDisabledEnrichmentProviders,
+  getStoredEnrichmentKey,
+  isEnrichmentProviderEnabled,
+} from '../shared/enrichmentKeys.ts';
 import type { FallbackProvider, ModelPolicyConfig } from '../shared/types.ts';
 
 export class HtmlResponseError extends Error {
@@ -119,6 +124,8 @@ export async function apiFetchJson<T>(
     extraHeaders?: Record<string, string>;
     signal?: AbortSignal;
     retryBaseDelayMs?: number;
+    maxAttempts?: number;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -128,6 +135,11 @@ export async function apiFetchJson<T>(
 
   if (options.body) {
     headers['Content-Type'] = 'application/json';
+  }
+
+  const primaryKey = getStoredPrimaryApiKey();
+  if (primaryKey) {
+    headers['x-primary-api-key'] = primaryKey;
   }
 
   if (options.explicitFallbackKey) {
@@ -141,15 +153,49 @@ export async function apiFetchJson<T>(
     }
   }
 
-  const method = options.method || (options.body ? 'POST' : 'GET');
-  const bodyStr = options.body ? JSON.stringify(options.body) : undefined;
-  const maxAttempts = 4;
+  const tinyfishKey = isEnrichmentProviderEnabled('tinyfish') ? getStoredEnrichmentKey('tinyfish') : '';
+  const getleadsKey = isEnrichmentProviderEnabled('getleads') ? getStoredEnrichmentKey('getleads') : '';
+  const hunterKey = isEnrichmentProviderEnabled('hunter') ? getStoredEnrichmentKey('hunter') : '';
+  if (tinyfishKey && !headers['x-tinyfish-api-key']) headers['x-tinyfish-api-key'] = tinyfishKey;
+  if (getleadsKey && !headers['x-getleads-api-key']) headers['x-getleads-api-key'] = getleadsKey;
+  if (hunterKey && !headers['x-hunter-api-key']) headers['x-hunter-api-key'] = hunterKey;
+  const disabledEnrichers = getDisabledEnrichmentProviders();
+  if (disabledEnrichers.length > 0 && !headers['x-enrichment-disabled']) {
+    headers['x-enrichment-disabled'] = disabledEnrichers.join(',');
+  }
+
+  let finalBody = options.body;
+  if (finalBody && typeof finalBody === 'object' && !('primaryApiKey' in finalBody) && primaryKey) {
+    finalBody = { ...finalBody, primaryApiKey: primaryKey };
+  }
+
+  const method = options.method || (finalBody ? 'POST' : 'GET');
+  const bodyStr = finalBody ? JSON.stringify(finalBody) : undefined;
+  const maxAttempts = Math.max(1, Math.min(6, options.maxAttempts ?? 4));
   const baseDelay = options.retryBaseDelayMs ?? 1200;
+  const perAttemptTimeoutMs =
+    typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 0;
 
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (options.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
+    }
+
+    let attemptController: AbortController | undefined;
+    let attemptTimer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const onParentAbort = () => attemptController?.abort();
+
+    if (perAttemptTimeoutMs > 0) {
+      attemptController = new AbortController();
+      if (options.signal) {
+        options.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      attemptTimer = setTimeout(() => {
+        timedOut = true;
+        attemptController?.abort();
+      }, perAttemptTimeoutMs);
     }
 
     try {
@@ -159,7 +205,7 @@ export async function apiFetchJson<T>(
         body: bodyStr,
         credentials: 'same-origin',
         cache: 'no-store',
-        signal: options.signal,
+        signal: attemptController ? attemptController.signal : options.signal,
       });
 
       const isRetryableStatus =
@@ -171,16 +217,21 @@ export async function apiFetchJson<T>(
 
       return await parseSafeJsonResponse<T>(res, url);
     } catch (err) {
-      if (options.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (options.signal?.aborted || (!timedOut && err instanceof DOMException && err.name === 'AbortError')) {
         throw err;
       }
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isHtmlWarmup = err instanceof HtmlResponseError || /received HTML instead of JSON/i.test(msg);
+      const normalizedErr = timedOut
+        ? new Error(`${url} timed out after ${Math.round(perAttemptTimeoutMs / 1000)}s.`)
+        : err;
+      lastError = normalizedErr;
+      const msg = normalizedErr instanceof Error ? normalizedErr.message : String(normalizedErr);
+      const isHtmlWarmup =
+        normalizedErr instanceof HtmlResponseError || /received HTML instead of JSON/i.test(msg);
       const isTransientNetwork =
+        timedOut ||
         isHtmlWarmup ||
-        err instanceof TypeError ||
-        /failed to fetch|networkerror|load failed|502|503|504|429/i.test(msg);
+        normalizedErr instanceof TypeError ||
+        /failed to fetch|networkerror|load failed|timed out|502|503|504|429/i.test(msg);
 
       if (isTransientNetwork && attempt < maxAttempts - 1) {
         await sleepWithAbort(baseDelay * (attempt + 1), options.signal);
@@ -192,7 +243,12 @@ export async function apiFetchJson<T>(
         }
         continue;
       }
-      throw err;
+      throw normalizedErr;
+    } finally {
+      if (attemptTimer) clearTimeout(attemptTimer);
+      if (attemptController && options.signal) {
+        options.signal.removeEventListener('abort', onParentAbort);
+      }
     }
   }
 
@@ -202,6 +258,7 @@ export async function apiFetchJson<T>(
 export async function apiDownloadXlsx(payload: {
   leads: unknown[];
   contacts: unknown[];
+  scopes?: unknown[];
 }): Promise<void> {
   const fetchXlsx = () =>
     fetch('/api/export/xlsx', {
@@ -231,6 +288,124 @@ export async function apiDownloadXlsx(payload: {
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
   anchor.download = `jpsl-harvest-export-${new Date().toISOString().slice(0, 10)}.xlsx`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+}
+
+export async function apiFetchTechLogs(params: {
+  idToken: string;
+  activePersona?: string;
+  level?: string;
+  subsystem?: string;
+  runId?: string;
+  scopeId?: string;
+  q?: string;
+  limit?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params.level && params.level !== 'all') qs.set('level', params.level);
+  if (params.subsystem && params.subsystem !== 'ALL') qs.set('subsystem', params.subsystem);
+  if (params.runId) qs.set('runId', params.runId);
+  if (params.scopeId) qs.set('scopeId', params.scopeId);
+  if (params.q) qs.set('q', params.q);
+  if (params.limit) qs.set('limit', String(params.limit));
+
+  return apiFetchJson<import('../shared/types.ts').TechLogsResponse>(
+    `/api/admin/tech-logs?${qs.toString()}`,
+    {
+      method: 'GET',
+      maxAttempts: 2,
+      extraHeaders: {
+        Authorization: `Bearer ${params.idToken}`,
+        ...(params.activePersona ? { 'x-active-persona': params.activePersona } : {}),
+      },
+    },
+  );
+}
+
+export async function apiFetchRunTechLogs(params: {
+  runId: string;
+  idToken: string;
+  activePersona?: string;
+}) {
+  return apiFetchJson<{
+    ok: boolean;
+    runId: string;
+    logs: import('../shared/types.ts').TechLogEntry[];
+  }>(`/api/pipeline/run-logs/${encodeURIComponent(params.runId)}`, {
+    method: 'GET',
+    maxAttempts: 2,
+    extraHeaders: {
+      Authorization: `Bearer ${params.idToken}`,
+      ...(params.activePersona ? { 'x-active-persona': params.activePersona } : {}),
+    },
+  });
+}
+
+export async function apiClearTechLogs(params: {
+  idToken: string;
+  activePersona?: string;
+}) {
+  return apiFetchJson<{ ok: boolean; clearedCount: number }>('/api/admin/tech-logs/clear', {
+    method: 'POST',
+    maxAttempts: 1,
+    body: {},
+    extraHeaders: {
+      Authorization: `Bearer ${params.idToken}`,
+      ...(params.activePersona ? { 'x-active-persona': params.activePersona } : {}),
+    },
+  });
+}
+
+export async function apiDownloadTechLogsXlsx(params: {
+  idToken: string;
+  activePersona?: string;
+  runId?: string;
+  techLogs?: unknown[];
+  versionChanges?: unknown[];
+  runs?: unknown[];
+  scopes?: unknown[];
+}): Promise<void> {
+  const fetchObs = () =>
+    fetch('/api/admin/tech-logs/export', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+        ...(params.activePersona ? { 'x-active-persona': params.activePersona } : {}),
+      },
+      body: JSON.stringify({
+        runId: params.runId || '',
+        techLogs: params.techLogs || [],
+        versionChanges: params.versionChanges || [],
+        runs: params.runs || [],
+        scopes: params.scopes || [],
+      }),
+    });
+
+  let res = await fetchObs();
+  let contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || res.status === 502 || res.status === 503 || res.status === 504) {
+    await sleepWithAbort(1500);
+    await waitForBackendJsonReady();
+    res = await fetchObs();
+    contentType = (res.headers.get('content-type') || '').toLowerCase();
+  }
+
+  if (!res.ok || contentType.includes('text/html')) {
+    await parseSafeJsonResponse(res, '/api/admin/tech-logs/export');
+    return;
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = `jio-vantage-observability-${params.runId ? `${params.runId}-` : ''}${new Date().toISOString().slice(0, 10)}.xlsx`;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
@@ -269,4 +444,3 @@ export async function apiDownloadProductDoc(): Promise<void> {
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 }
-

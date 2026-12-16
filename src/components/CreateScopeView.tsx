@@ -2,11 +2,11 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  CopyPlus,
   ExternalLink,
   Loader2,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Save,
@@ -23,15 +23,24 @@ import {
   SCOPE_TEMPLATES,
   type GateRuleTemplateSeed,
 } from '../shared/catalog.ts';
-import { evaluateScopeQualityDeterministic } from '../shared/scopeQuality.ts';
+import { MCP_PERSPECTIVE_OPTIONS } from '../shared/mcpCatalog.ts';
+import {
+  allocateUniqueRuleCode,
+  evaluateScopeQualityDeterministic,
+  findMatchingRuleForUpdate,
+  normalizeSourceUrlKey,
+} from '../shared/scopeQuality.ts';
 import type {
   AiEvaluationMode,
   AiScopeBlueprint,
+  AiScopeSuggestionMcpConnector,
   CustomAccessPattern,
-  CustomSourceRecord,
   DailyConfigRecord,
   GateRuleCategory,
-  HarvestScopeRecord,
+  McpAuthType,
+  McpConnectorRecord,
+  McpPerspective,
+  McpTransportType,
   ModelPolicyConfig,
   ScopeImprovementPlan,
   ScopeQualityAuditReport,
@@ -39,6 +48,7 @@ import type {
   ScopeStatus,
   ScopeTemplateKey,
 } from '../shared/types.ts';
+import { CompetitorsInput } from './CompetitorsInput.tsx';
 import { ScopeQualityPanel } from './ScopeQualityPanel.tsx';
 import { TargetAudienceMultiSelect } from './TargetAudienceMultiSelect.tsx';
 
@@ -53,7 +63,6 @@ interface InlineCustomSourceDraft {
   cssLinkSelector: string;
   manualListText: string;
   enabled: boolean;
-  originSourceId?: string;
   aiReason?: string;
   verifiedHttpStatus?: number;
   verifiedNote?: string;
@@ -64,10 +73,25 @@ interface EditableRuleDraft extends GateRuleTemplateSeed {
   aiReason?: string;
 }
 
+export interface SuggestedMcpDraft extends AiScopeSuggestionMcpConnector {
+  selected: boolean;
+  scopeAssignment: 'scope' | 'ALL';
+  localAuthToken: string;
+  alreadyConnected: boolean;
+}
+
+export interface CreateScopeMcpAttachment {
+  connector: Omit<AiScopeSuggestionMcpConnector, 'reason' | 'isCustom'> & {
+    scopeId: 'scope' | 'ALL';
+    enabled: boolean;
+  };
+  localAuthToken?: string;
+}
+
 interface CreateScopeViewProps {
-  existingCustomSources?: CustomSourceRecord[];
-  existingScopes?: HarvestScopeRecord[];
   config?: DailyConfigRecord | null;
+  isAdmin?: boolean;
+  existingConnectors?: McpConnectorRecord[];
   onCreateScope: (params: {
     scope: {
       name: string;
@@ -86,14 +110,16 @@ interface CreateScopeViewProps {
       enableSearchGrounding: boolean;
       dailyEmailTarget: number;
       targetAudiences: string[];
+      competitors?: string[];
     };
     rules: Array<GateRuleTemplateSeed & { isBuiltIn: boolean }>;
     customSources: Array<
       Omit<
         InlineCustomSourceDraft,
-        'originSourceId' | 'aiReason' | 'verifiedHttpStatus' | 'verifiedNote'
+        'aiReason' | 'verifiedHttpStatus' | 'verifiedNote'
       >
     >;
+    mcpConnectors?: CreateScopeMcpAttachment[];
     launchImmediately: boolean;
   }) => Promise<void>;
   onCancel: () => void;
@@ -130,9 +156,9 @@ const RULE_CATEGORY_LABELS: Record<GateRuleCategory, string> = {
 };
 
 export function CreateScopeView({
-  existingCustomSources = [],
-  existingScopes = [],
   config = null,
+  isAdmin = false,
+  existingConnectors = [],
   onCreateScope,
   onCancel,
 }: CreateScopeViewProps) {
@@ -156,6 +182,7 @@ export function CreateScopeView({
   const [aiMode, setAiMode] = useState<AiEvaluationMode>('lite_hybrid');
   const [dailyEmailTarget, setDailyEmailTarget] = useState(50);
   const [targetAudiences, setTargetAudiences] = useState<string[]>(['Businesses (B2B Companies)']);
+  const [competitors, setCompetitors] = useState<string[]>([]);
   const [droppedBrokenUrlsCount, setDroppedBrokenUrlsCount] = useState(0);
   const [maxLeadsPerRun, setMaxLeadsPerRun] = useState(120);
   const [concurrency, setConcurrency] = useState(5);
@@ -164,6 +191,16 @@ export function CreateScopeView({
   const [enabledSources, setEnabledSources] = useState<string[]>([]);
   const [rules, setRules] = useState<EditableRuleDraft[]>([]);
   const [customSources, setCustomSources] = useState<InlineCustomSourceDraft[]>([]);
+  const [mcpSuggestions, setMcpSuggestions] = useState<SuggestedMcpDraft[]>([]);
+  const [showAddMcpForm, setShowAddMcpForm] = useState(false);
+  const [newMcpName, setNewMcpName] = useState('');
+  const [newMcpEndpointUrl, setNewMcpEndpointUrl] = useState('');
+  const [newMcpTransport, setNewMcpTransport] = useState<McpTransportType>('streamable_http');
+  const [newMcpAuthType, setNewMcpAuthType] = useState<McpAuthType>('bearer');
+  const [newMcpAuthHeader, setNewMcpAuthHeader] = useState('Authorization');
+  const [newMcpToken, setNewMcpToken] = useState('');
+  const [newMcpPerspective, setNewMcpPerspective] = useState<McpPerspective>('lead_enrichment');
+  const [newMcpDefaultTool, setNewMcpDefaultTool] = useState('');
   const [liveQualityReport, setLiveQualityReport] = useState<ScopeQualityAuditReport | null>(null);
   const [checkingQuality, setCheckingQuality] = useState(false);
 
@@ -171,7 +208,6 @@ export function CreateScopeView({
   const [showTemplates, setShowTemplates] = useState(false);
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [showAllBuiltins, setShowAllBuiltins] = useState(false);
-  const [showReuseSources, setShowReuseSources] = useState(false);
   const [showAddSourceForm, setShowAddSourceForm] = useState(false);
   const [showAddRuleForm, setShowAddRuleForm] = useState(false);
   const [ruleFilterCat, setRuleFilterCat] = useState<'ALL' | GateRuleCategory>('ALL');
@@ -208,29 +244,6 @@ export function CreateScopeView({
       fallbackModel: config?.fallbackModel || 'gemini-4-hydrogen',
     }),
     [config],
-  );
-
-  const scopeNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of existingScopes) map.set(s.scopeId, s.name);
-    return map;
-  }, [existingScopes]);
-
-  const previousCatalogueSources = useMemo(() => {
-    const seen = new Set<string>();
-    const list: CustomSourceRecord[] = [];
-    for (const src of existingCustomSources) {
-      const fingerprint = `${src.name.trim().toLowerCase()}|${(src.endpointUrl || '').trim().toLowerCase()}|${(src.manualListText || '').trim().slice(0, 80)}`;
-      if (seen.has(fingerprint)) continue;
-      seen.add(fingerprint);
-      list.push(src);
-    }
-    return list;
-  }, [existingCustomSources]);
-
-  const selectedPreviousIds = useMemo(
-    () => new Set(customSources.map((cs) => cs.originSourceId).filter(Boolean)),
-    [customSources],
   );
 
   const handleGenerateFromPrompt = async (explicitPrompt?: string) => {
@@ -315,6 +328,32 @@ export function CreateScopeView({
         })),
       );
 
+      const existingMcpCatalogIds = new Set(
+        existingConnectors.map((c) => c.catalogId).filter(Boolean),
+      );
+      const existingMcpUrlKeys = new Set(
+        existingConnectors
+          .map((c) => c.endpointUrl.toLowerCase().replace(/\/+$/, ''))
+          .filter(Boolean),
+      );
+
+      setMcpSuggestions(
+        (blueprint.suggestedMcpConnectors || []).map((m) => {
+          const urlKey = m.endpointUrl.toLowerCase().replace(/\/+$/, '');
+          const alreadyConnected = Boolean(
+            (m.catalogId && existingMcpCatalogIds.has(m.catalogId)) ||
+              (urlKey && existingMcpUrlKeys.has(urlKey)),
+          );
+          return {
+            ...m,
+            selected: !alreadyConnected,
+            scopeAssignment: 'scope',
+            localAuthToken: '',
+            alreadyConnected,
+          };
+        }),
+      );
+
       setAiRationale(blueprint.summaryRationale);
       setAiModelLabel(blueprint.modelMeta?.activeModel || '');
       setHasDraft(true);
@@ -331,6 +370,52 @@ export function CreateScopeView({
     } finally {
       setGenerating(false);
     }
+  };
+
+  const addCustomMcpDraft = () => {
+    const cleanUrl = newMcpEndpointUrl.trim();
+    const cleanName = newMcpName.trim();
+    if (!cleanName || !/^https:\/\//i.test(cleanUrl)) return;
+    const urlKey = cleanUrl.toLowerCase().replace(/\/+$/, '');
+    const alreadyConnected = existingConnectors.some(
+      (c) => c.endpointUrl.toLowerCase().replace(/\/+$/, '') === urlKey,
+    );
+    setMcpSuggestions((prev) => [
+      ...prev,
+      {
+        catalogId: '',
+        name: cleanName,
+        provider: cleanName,
+        description: `Custom MCP connector attached during creation of ${name || 'this scope'}.`,
+        endpointUrl: cleanUrl,
+        docsUrl: '',
+        transport: newMcpTransport,
+        authType: newMcpAuthType,
+        authHeaderName:
+          newMcpAuthType === 'api_key'
+            ? newMcpAuthHeader.trim() || 'X-API-Key'
+            : newMcpAuthType === 'bearer'
+              ? 'Authorization'
+              : '',
+        perspective: newMcpPerspective,
+        category: 'Lead & Contact Enrichment',
+        lifecycleStages: ['ENRICHING', 'QUALIFIED'],
+        growthOutcomes: ['Contact & Email Coverage'],
+        defaultToolName: newMcpDefaultTool.trim(),
+        autoRunOnEnrich: newMcpPerspective === 'lead_enrichment',
+        reason: 'Custom MCP server attached by user.',
+        isCustom: true,
+        selected: true,
+        scopeAssignment: 'scope',
+        localAuthToken: newMcpToken.trim(),
+        alreadyConnected,
+      },
+    ]);
+    setNewMcpName('');
+    setNewMcpEndpointUrl('');
+    setNewMcpToken('');
+    setNewMcpDefaultTool('');
+    setShowAddMcpForm(false);
   };
 
   const applyTemplate = (key: ScopeTemplateKey) => {
@@ -360,34 +445,6 @@ export function CreateScopeView({
     setEnabledSources((prev) =>
       prev.includes(sourceId) ? prev.filter((id) => id !== sourceId) : [...prev, sourceId],
     );
-  };
-
-  const togglePreviousCustomSource = (prevSrc: CustomSourceRecord) => {
-    const existsIdx = customSources.findIndex((cs) => cs.originSourceId === prevSrc.sourceId);
-    if (existsIdx >= 0) {
-      setCustomSources((prev) => prev.filter((_, i) => i !== existsIdx));
-      if (editingCustomIdx === existsIdx) resetCustomSourceForm();
-      else if (editingCustomIdx !== null && editingCustomIdx > existsIdx) {
-        setEditingCustomIdx(editingCustomIdx - 1);
-      }
-      return;
-    }
-    setCustomSources((prev) => [
-      ...prev,
-      {
-        name: prevSrc.name,
-        accessPattern: prevSrc.accessPattern,
-        endpointUrl: prevSrc.endpointUrl || '',
-        jsonArrayPath: prevSrc.jsonArrayPath || '',
-        jsonWebsiteField: prevSrc.jsonWebsiteField || 'website',
-        jsonNameField: prevSrc.jsonNameField || 'name',
-        jsonCityField: prevSrc.jsonCityField || 'city',
-        cssLinkSelector: prevSrc.cssLinkSelector || 'a[href^="http"]',
-        manualListText: prevSrc.manualListText || '',
-        enabled: true,
-        originSourceId: prevSrc.sourceId,
-      },
-    ]);
   };
 
   const resetCustomSourceForm = () => {
@@ -428,7 +485,6 @@ export function CreateScopeView({
       cssLinkSelector: 'a[href^="http"]',
       manualListText: newCsInputMode === 'list' ? newCsManualText.trim() : '',
       enabled: existingItem ? existingItem.enabled : true,
-      originSourceId: existingItem?.originSourceId,
       aiReason: existingItem?.aiReason,
     };
 
@@ -686,6 +742,7 @@ export function CreateScopeView({
     if (u.targetDomain !== undefined) setTargetDomain(u.targetDomain);
     if (u.evaluatorPromptContext !== undefined) setEvaluatorPromptContext(u.evaluatorPromptContext);
     if (u.targetAudiences !== undefined) setTargetAudiences(u.targetAudiences);
+    if (u.dailyEmailTarget !== undefined) setDailyEmailTarget(u.dailyEmailTarget);
     if (u.status !== undefined) setStatus(u.status);
     if (u.maxLeadsPerRun !== undefined) setMaxLeadsPerRun(u.maxLeadsPerRun);
     if (u.concurrency !== undefined) setConcurrency(u.concurrency);
@@ -695,20 +752,27 @@ export function CreateScopeView({
 
     if (plan.customSourceUrlsToRemove.length > 0 || plan.customSourcesToAdd.length > 0) {
       const removeKeys = new Set(
-        plan.customSourceUrlsToRemove.map((r) =>
-          r.endpointUrl.trim().toLowerCase().replace(/\/+$/, ''),
-        ),
+        plan.customSourceUrlsToRemove
+          .map((r) => normalizeSourceUrlKey(r.endpointUrl))
+          .filter(Boolean),
+      );
+      const removeNames = new Set(
+        plan.customSourceUrlsToRemove
+          .map((r) => String(r.name || '').trim().toLowerCase())
+          .filter(Boolean),
       );
       setCustomSources((prev) => {
-        const kept = prev.filter(
-          (cs) => !removeKeys.has(cs.endpointUrl.trim().toLowerCase().replace(/\/+$/, '')),
-        );
+        const kept = prev.filter((cs) => {
+          const csKey = normalizeSourceUrlKey(cs.endpointUrl);
+          const csName = String(cs.name || '').trim().toLowerCase();
+          return !(csKey && removeKeys.has(csKey)) && !(csName && removeNames.has(csName));
+        });
         const existingKeys = new Set(
-          kept.map((cs) => cs.endpointUrl.trim().toLowerCase().replace(/\/+$/, '')),
+          kept.map((cs) => normalizeSourceUrlKey(cs.endpointUrl)).filter(Boolean),
         );
         const toAdd: InlineCustomSourceDraft[] = [];
         for (const s of plan.customSourcesToAdd) {
-          const key = s.endpointUrl.trim().toLowerCase().replace(/\/+$/, '');
+          const key = normalizeSourceUrlKey(s.endpointUrl);
           if (!key || existingKeys.has(key)) continue;
           existingKeys.add(key);
           toAdd.push({
@@ -719,7 +783,7 @@ export function CreateScopeView({
             jsonWebsiteField: 'website',
             jsonNameField: 'name',
             jsonCityField: 'city',
-            cssLinkSelector: 'a[href^="http"]',
+            cssLinkSelector: '',
             manualListText: '',
             enabled: true,
             aiReason: s.reason,
@@ -732,12 +796,18 @@ export function CreateScopeView({
     }
 
     if (plan.rulesToUpdate.length > 0 || plan.rulesToAdd.length > 0) {
-      const updateMap = new Map(
-        plan.rulesToUpdate.map((ru) => [ru.code.trim().toUpperCase(), ru]),
-      );
       setRules((prev) => {
-        const updated = prev.map((r) => {
-          const upd = updateMap.get(r.code.trim().toUpperCase());
+        const updateByIdx = new Map<number, (typeof plan.rulesToUpdate)[number]>();
+        for (const ru of plan.rulesToUpdate) {
+          const matched = findMatchingRuleForUpdate(prev, ru);
+          if (!matched) continue;
+          const idx = prev.indexOf(matched);
+          if (idx >= 0 && !updateByIdx.has(idx)) {
+            updateByIdx.set(idx, ru);
+          }
+        }
+        const updated = prev.map((r, idx) => {
+          const upd = updateByIdx.get(idx);
           if (!upd) return r;
           return {
             ...r,
@@ -747,17 +817,17 @@ export function CreateScopeView({
             enabled: upd.enabled ?? r.enabled,
           };
         });
-        const existingCodes = new Set(updated.map((r) => r.code.trim().toUpperCase()));
+        const usedCodes = new Set(
+          updated.map((r) => String(r.code || '').trim().toUpperCase()).filter(Boolean),
+        );
         const appended: EditableRuleDraft[] = [];
-        let orderBase = updated.length * 10;
+        let orderBase = updated.reduce((max, r) => Math.max(max, r.sortOrder || 0), 0);
         for (const nr of plan.rulesToAdd) {
-          const codeKey = nr.code.trim().toUpperCase();
-          if (existingCodes.has(codeKey)) continue;
-          existingCodes.add(codeKey);
+          const allocatedCode = allocateUniqueRuleCode(nr.category, nr.code, usedCodes);
           orderBase += 10;
           appended.push({
             category: nr.category,
-            code: nr.code,
+            code: allocatedCode,
             name: nr.name,
             description: nr.description,
             purposeCode: nr.purposeCode || '',
@@ -786,6 +856,27 @@ export function CreateScopeView({
     setErrorMsg('');
     setSubmitting(true);
     try {
+      const selectedMcpAttachments: CreateScopeMcpAttachment[] = mcpSuggestions
+        .filter((m) => m.selected && /^https:\/\//i.test(m.endpointUrl))
+        .map(
+          ({
+            selected: _sel,
+            scopeAssignment,
+            localAuthToken,
+            alreadyConnected: _already,
+            reason: _reason,
+            isCustom: _isCustom,
+            ...rest
+          }) => ({
+            connector: {
+              ...rest,
+              scopeId: scopeAssignment === 'ALL' && isAdmin ? 'ALL' : 'scope',
+              enabled: true,
+            },
+            localAuthToken: localAuthToken.trim() || undefined,
+          }),
+        );
+
       await onCreateScope({
         scope: {
           name: name.trim(),
@@ -804,17 +895,18 @@ export function CreateScopeView({
           enableSearchGrounding,
           dailyEmailTarget,
           targetAudiences,
+          competitors,
         },
         rules: rules.map(({ aiReason: _reason, ...rest }) => rest),
         customSources: customSources.map(
           ({
-            originSourceId: _origin,
             aiReason: _reason,
             verifiedHttpStatus: _vStatus,
             verifiedNote: _vNote,
             ...rest
           }) => rest,
         ),
+        mcpConnectors: selectedMcpAttachments,
         launchImmediately,
       });
     } catch (err) {
@@ -851,10 +943,10 @@ export function CreateScopeView({
   );
 
   return (
-    <div className="space-y-6 max-w-5xl">
+    <div className="space-y-6 w-full">
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">
             Create New Scope with AI
           </h1>
@@ -865,7 +957,7 @@ export function CreateScopeView({
         <button
           type="button"
           onClick={onCancel}
-          className="self-start sm:self-auto px-3.5 py-2 sm:py-1.5 text-sm border border-[#E5E7EB] bg-white rounded-md text-[#5C6470] hover:text-[#1A1A1A]"
+          className="self-start sm:self-auto inline-flex items-center justify-center h-9 px-3.5 text-xs font-medium border border-[#E5E7EB] bg-white rounded-md text-[#5C6470] hover:text-[#1A1A1A] whitespace-nowrap shrink-0"
         >
           Cancel
         </button>
@@ -1040,8 +1132,9 @@ export function CreateScopeView({
                 </div>
                 <p className="text-xs text-[#374151]">{aiRationale}</p>
               </div>
-              <div className="text-[11px] font-mono text-[#5C6470] shrink-0">
+              <div className="text-[11px] font-mono tabular-nums text-[#5C6470] shrink-0">
                 {enabledSources.length} directories · {customSources.filter((c) => c.enabled).length} URLs ·{' '}
+                {mcpSuggestions.filter((m) => m.selected).length} MCPs ·{' '}
                 {rules.filter((r) => r.enabled).length} active checks
                 {aiModelLabel ? ` · ${aiModelLabel}` : ''}
               </div>
@@ -1101,6 +1194,11 @@ export function CreateScopeView({
                 </select>
               </label>
             </div>
+
+            <CompetitorsInput
+              value={competitors}
+              onChange={setCompetitors}
+            />
 
             {showAdvancedSettings && (
               <div className="pt-4 border-t border-[#F0F1F4] space-y-4">
@@ -1218,16 +1316,6 @@ export function CreateScopeView({
                   <Plus className="w-3.5 h-3.5" />
                   Add Source URL
                 </button>
-                {previousCatalogueSources.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowReuseSources((v) => !v)}
-                    className="inline-flex items-center gap-1 text-[#5A189A] font-medium hover:underline"
-                  >
-                    <CopyPlus className="w-3.5 h-3.5" />
-                    Reuse from other scopes ({previousCatalogueSources.length})
-                  </button>
-                )}
               </div>
             </div>
 
@@ -1356,7 +1444,7 @@ export function CreateScopeView({
                               ),
                             )
                           }
-                          className="mt-0.5 accent-[#5A189A]"
+                          className="mt-0.5 accent-[#5A189A] shrink-0"
                         />
                         <div className="min-w-0 space-y-0.5">
                           <div className="font-medium text-[#1A1A1A] flex flex-wrap items-center gap-1.5">
@@ -1370,9 +1458,6 @@ export function CreateScopeView({
                               <span className="text-[10px] font-mono text-[#5A189A]">
                                 AI Suggested
                               </span>
-                            )}
-                            {cs.originSourceId && (
-                              <span className="text-[10px] font-mono text-[#5C6470]">Reused</span>
                             )}
                           </div>
                           {cs.endpointUrl ? (
@@ -1413,51 +1498,6 @@ export function CreateScopeView({
                       </div>
                     </div>
                   ))}
-                </div>
-              </div>
-            )}
-
-            {/* Reuse from Other Scopes */}
-            {showReuseSources && previousCatalogueSources.length > 0 && (
-              <div className="p-3.5 rounded-md border border-[#E5E7EB] bg-[#F9FAFB] space-y-2.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-[#1A1A1A]">
-                    Saved Sources from Existing Scopes
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowReuseSources(false)}
-                    className="text-[#5C6470] hover:text-[#1A1A1A]"
-                  >
-                    Done
-                  </button>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-44 overflow-y-auto">
-                  {previousCatalogueSources.map((src) => {
-                    const checked = selectedPreviousIds.has(src.sourceId);
-                    const originScopeName = scopeNameById.get(src.scopeId) || 'Existing Scope';
-                    return (
-                      <label
-                        key={src.sourceId}
-                        className={`flex items-start gap-2 p-2 rounded border cursor-pointer text-xs bg-white ${
-                          checked ? 'border-[#5A189A]/50' : 'border-[#E5E7EB]'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => togglePreviousCustomSource(src)}
-                          className="mt-0.5 accent-[#5A189A]"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-medium text-[#1A1A1A] truncate">{src.name}</div>
-                          <div className="text-[11px] text-[#5C6470] truncate">
-                            {originScopeName} {src.endpointUrl ? `· ${src.endpointUrl}` : ''}
-                          </div>
-                        </div>
-                      </label>
-                    );
-                  })}
                 </div>
               </div>
             )}
@@ -1514,7 +1554,7 @@ export function CreateScopeView({
                         type="checkbox"
                         checked={checked}
                         onChange={() => toggleBuiltinSource(src.id)}
-                        className="mt-0.5 accent-[#5A189A]"
+                        className="mt-0.5 accent-[#5A189A] shrink-0"
                       />
                       <div className="text-xs min-w-0">
                         <div className="font-medium text-[#1A1A1A]">{src.name}</div>
@@ -1529,12 +1569,278 @@ export function CreateScopeView({
             </div>
           </div>
 
-          {/* 3. AI-Suggested Qualification Gates & Rules */}
+          {/* 3. AI-Suggested MCP Connectors & Integrations */}
+          <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[#1A1A1A] flex items-center gap-2">
+                  <Plug className="w-4 h-4 text-[#5A189A]" />
+                  <span>3. Suggested MCP Connectors &amp; Integrations</span>
+                </h2>
+                <p className="text-xs text-[#5C6470] mt-0.5">
+                  AI recommends MCP servers for enrichment, CRM lifecycle sync, and outbound growth. Select which connectors to attach on scope creation or add a custom MCP server.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddMcpForm((v) => !v)}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-[#1A1A1A] text-white rounded-md hover:bg-[#333333] whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Attach Custom MCP
+              </button>
+            </div>
+
+            {showAddMcpForm && (
+              <div className="p-4 rounded-md border border-[#5A189A]/30 bg-[#5A189A]/[0.02] space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[#1A1A1A]">
+                    Attach New Custom MCP Server to This Scope
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddMcpForm(false)}
+                    className="text-[#5C6470] hover:text-[#1A1A1A] inline-flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Close
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    placeholder="MCP Name (e.g., Clearbit MCP)"
+                    value={newMcpName}
+                    onChange={(e) => setNewMcpName(e.target.value)}
+                    className="px-3 py-2 bg-white border border-[#E5E7EB] rounded-md"
+                  />
+                  <input
+                    type="url"
+                    placeholder="https://mcp.provider.com/mcp"
+                    value={newMcpEndpointUrl}
+                    onChange={(e) => setNewMcpEndpointUrl(e.target.value)}
+                    className="md:col-span-2 px-3 py-2 font-mono bg-white border border-[#E5E7EB] rounded-md"
+                  />
+                  <select
+                    value={newMcpTransport}
+                    onChange={(e) => setNewMcpTransport(e.target.value as McpTransportType)}
+                    className="px-3 py-2 bg-white border border-[#E5E7EB] rounded-md"
+                  >
+                    <option value="streamable_http">Streamable HTTP</option>
+                    <option value="sse">HTTP + SSE</option>
+                  </select>
+                  <select
+                    value={newMcpPerspective}
+                    onChange={(e) => setNewMcpPerspective(e.target.value as McpPerspective)}
+                    className="px-3 py-2 bg-white border border-[#E5E7EB] rounded-md"
+                  >
+                    {MCP_PERSPECTIVE_OPTIONS.filter((o) => o.id !== 'ALL').map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Default Tool (optional)"
+                    value={newMcpDefaultTool}
+                    onChange={(e) => setNewMcpDefaultTool(e.target.value)}
+                    className="px-3 py-2 font-mono bg-white border border-[#E5E7EB] rounded-md"
+                  />
+                  <select
+                    value={newMcpAuthType}
+                    onChange={(e) => {
+                      const next = e.target.value as McpAuthType;
+                      setNewMcpAuthType(next);
+                      setNewMcpAuthHeader(
+                        next === 'api_key' ? 'X-API-Key' : next === 'bearer' ? 'Authorization' : '',
+                      );
+                    }}
+                    className={`px-3 py-2 bg-white border border-[#E5E7EB] rounded-md ${
+                      newMcpAuthType === 'none' ? 'md:col-span-3' : ''
+                    }`}
+                  >
+                    <option value="none">No Auth</option>
+                    <option value="bearer">Bearer Token</option>
+                    <option value="api_key">Custom API Key Header</option>
+                  </select>
+                  {newMcpAuthType === 'api_key' && (
+                    <input
+                      type="text"
+                      placeholder="Header (e.g., X-API-Key)"
+                      value={newMcpAuthHeader}
+                      onChange={(e) => setNewMcpAuthHeader(e.target.value)}
+                      className="px-3 py-2 font-mono bg-white border border-[#E5E7EB] rounded-md"
+                    />
+                  )}
+                  {newMcpAuthType !== 'none' && (
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Access Token / Key (browser-local only)"
+                      value={newMcpToken}
+                      onChange={(e) => setNewMcpToken(e.target.value)}
+                      className={`px-3 py-2 font-mono bg-white border border-[#E5E7EB] rounded-md ${
+                        newMcpAuthType === 'api_key' ? '' : 'md:col-span-2'
+                      }`}
+                    />
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!newMcpName.trim() || !/^https:\/\//i.test(newMcpEndpointUrl.trim())}
+                    onClick={addCustomMcpDraft}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-40"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Add Custom MCP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddMcpForm(false)}
+                    className="px-3 py-1.5 border border-[#E5E7EB] bg-white rounded-md text-[#5C6470]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {mcpSuggestions.length > 0 ? (
+              <div className="divide-y divide-[#F0F1F4] border border-[#E5E7EB] rounded-md">
+                {mcpSuggestions.map((mcp, idx) => (
+                  <div
+                    key={`${mcp.catalogId || mcp.endpointUrl}_${idx}`}
+                    className="px-3.5 py-3 space-y-2 text-xs"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
+                      <label className="flex items-start gap-2.5 cursor-pointer min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={mcp.selected}
+                          onChange={() =>
+                            setMcpSuggestions((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, selected: !item.selected } : item,
+                              ),
+                            )
+                          }
+                          className="mt-0.5 accent-[#5A189A] shrink-0"
+                        />
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-semibold text-[#1A1A1A]">{mcp.name}</span>
+                            <span className="font-mono text-[10px] text-[#5C6470]">
+                              · {mcp.provider} · {mcp.category}
+                            </span>
+                            {mcp.alreadyConnected ? (
+                              <span className="font-mono text-[10px] font-semibold text-[#15803D]">
+                                · Already Connected in Workspace
+                              </span>
+                            ) : (
+                              <span className="font-mono text-[10px] font-semibold text-[#5A189A]">
+                                · {mcp.isCustom ? 'Custom MCP' : 'AI Suggested'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[11px] text-[#5C6470] truncate">
+                            {mcp.endpointUrl}
+                            {mcp.defaultToolName ? ` · tool: ${mcp.defaultToolName}` : ''}
+                          </div>
+                          <div className="text-[11px] text-[#374151]">{mcp.reason}</div>
+                        </div>
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMcpSuggestions((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="self-end sm:self-start text-[#DC2626] hover:underline font-medium shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+
+                    {mcp.selected && (
+                      <div className="pl-6 flex flex-wrap items-center gap-2 pt-1">
+                        {isAdmin && (
+                          <select
+                            value={mcp.scopeAssignment}
+                            onChange={(e) =>
+                              setMcpSuggestions((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? {
+                                        ...item,
+                                        scopeAssignment: e.target.value as 'scope' | 'ALL',
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
+                            className="h-8 px-2.5 text-xs bg-white border border-[#E5E7EB] rounded text-[#1A1A1A] w-full sm:w-auto sm:min-w-[210px]"
+                          >
+                            <option value="scope">Attach to This Scope Only</option>
+                            <option value="ALL">Attach to All Applicable Scopes</option>
+                          </select>
+                        )}
+                        <label className="inline-flex items-center gap-2 h-8 px-2.5 text-xs border border-[#E5E7EB] rounded bg-[#F9FAFB] cursor-pointer text-[#374151] shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={mcp.autoRunOnEnrich}
+                            onChange={(e) =>
+                              setMcpSuggestions((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? { ...item, autoRunOnEnrich: e.target.checked }
+                                    : item,
+                                ),
+                              )
+                            }
+                            className="accent-[#5A189A] shrink-0"
+                          />
+                          <span className="whitespace-nowrap">Auto-run on enrich</span>
+                        </label>
+                        {mcp.authType !== 'none' && (
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={mcp.localAuthToken}
+                            onChange={(e) =>
+                              setMcpSuggestions((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? { ...item, localAuthToken: e.target.value }
+                                    : item,
+                                ),
+                              )
+                            }
+                            placeholder={`${mcp.authType === 'api_key' ? mcp.authHeaderName || 'API Key' : 'Bearer Token'} (optional, local only)`}
+                            className="h-8 px-2.5 text-xs font-mono bg-white border border-[#E5E7EB] rounded text-[#1A1A1A] flex-1 min-w-[210px]"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="p-4 rounded-md border border-[#E5E7EB] bg-[#F9FAFB] text-xs text-[#5C6470]">
+                No MCP connectors queued yet. Generate a blueprint from your prompt to receive AI-recommended MCP servers, or click &ldquo;Attach Custom MCP&rdquo;.
+              </div>
+            )}
+          </div>
+
+          {/* 4. AI-Suggested Qualification Gates & Rules */}
           <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-base font-semibold text-[#1A1A1A]">
-                  3. Qualification Gates &amp; Checks
+                  4. Qualification Gates &amp; Checks
                 </h2>
                 <p className="text-xs text-[#5C6470] mt-0.5">
                   AI generated these ICPs, hard gates, exclusions, and signals from your prompt. Edit, add, toggle, or delete any check.
@@ -1781,7 +2087,7 @@ export function CreateScopeView({
             </div>
           </div>
 
-          {/* 4. Live Scope Quality & Daily Readiness Check */}
+          {/* 5. Live Scope Quality & Daily Readiness Check */}
           <ScopeQualityPanel
             mode="config"
             report={liveQualityReport || deterministicQualityReport}

@@ -106,10 +106,51 @@ export const DIRECTORY_DOMAINS = new Set([
   'tiktok.com',
   'pinterest.com',
   'whatsapp.com',
+  'wa.me',
   't.me',
   'linktr.ee',
   'bit.ly',
   'tinyurl.com',
+  'goo.gl',
+  'ow.ly',
+  'buff.ly',
+  'lnkd.in',
+  'fb.me',
+  'instagr.am',
+  'forms.gle',
+  'rb.gy',
+  'cutt.ly',
+  'shorturl.at',
+  'rebrand.ly',
+  'vimeo.com',
+  'flickr.com',
+  'imgur.com',
+  'dropbox.com',
+  'wordpress.org',
+  'creativecommons.org',
+  'gravatar.com',
+  'googleusercontent.com',
+  'gstatic.com',
+  'googleapis.com',
+  'googletagmanager.com',
+  'google-analytics.com',
+  'doubleclick.net',
+  'jsdelivr.net',
+  'unpkg.com',
+  'amazonaws.com',
+  'cloudfront.net',
+  'akamaihd.net',
+  'fastly.net',
+  'cookiebot.com',
+  'onetrust.com',
+  'trustarc.com',
+  'dmca.com',
+  'bbb.org',
+  'naukri.com',
+  'indeed.com',
+  'monsterindia.com',
+  'shine.com',
+  'foundit.in',
   'example.com',
   'example.org',
   'example.net',
@@ -127,6 +168,7 @@ export function normalizeDomain(rawInput: string): string {
   if (!rawInput || typeof rawInput !== 'string') return '';
   let value = rawInput.trim().toLowerCase();
   if (!value) return '';
+  if (/^(?:javascript|data|blob|tel|sms|file):/i.test(value)) return '';
 
   // Strip surrounding angle brackets, quotes, trailing punctuation
   value = value.replace(/^[<("'`]+|[>)"'`,;]+$/g, '');
@@ -176,6 +218,7 @@ export function normalizeDomain(rawInput: string): string {
 export const NEWS_MEDIA_AND_EDITORIAL_DOMAINS = new Set([
   // Major Indian news, business, and fintech publications
   'indiatimes.com',
+  'timesofindia.com',
   'economictimes.com',
   'livemint.com',
   'mint.com',
@@ -185,6 +228,10 @@ export const NEWS_MEDIA_AND_EDITORIAL_DOMAINS = new Set([
   'entrackr.com',
   'business-standard.com',
   'financialexpress.com',
+  'businessworld.in',
+  'bwdisrupt.com',
+  'expresscomputer.in',
+  'techcircle.in',
   'thehindu.com',
   'thehindubusinessline.com',
   'hindustantimes.com',
@@ -308,6 +355,8 @@ const ARTICLE_PATH_SEGMENT_RE =
 
 const DATE_ARTICLE_PATH_RE = /\/(?:19|20)\d{2}\/(?:0?[1-9]|1[0-2])(?:\/|$)/;
 const EDITORIAL_EXTENSION_RE = /\.(?:cms|ece|shtml|amp)(?:[?#]|$)/i;
+const NON_ENTITY_ASSET_EXTENSION_RE =
+  /\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|tar|gz|jpe?g|png|gif|svg|webp|ico|css|js|mjs|cjs|map|xml|json|mp4|mp3|wav|webm|avi|mov|woff2?|ttf|eot|csv|txt)(?:[?#]|$)/i;
 
 const PERSON_BIO_PATH_ALLOW_RE =
   /\/(?:team|our-team|people|faculty|doctors?|physicians?|clinicians?|leadership|leaders|founders?|speakers?|experts?|practitioners?|consultants?|advisors?|profile|profiles|bio|about|staff|directory\/(?:people|doctors|faculty))\//i;
@@ -322,8 +371,8 @@ export function isNewsMediaOrEditorialDomain(domain: string): boolean {
 
 /**
  * Returns true if the full URL clearly points to an editorial article, blog post,
- * news story, how-to guide, glossary, FAQ, or forum thread rather than a company
- * homepage or a person's official bio/profile page.
+ * news story, how-to guide, glossary, FAQ, forum thread, or static asset/document link
+ * rather than a company homepage or a person's official bio/profile page.
  */
 export function looksLikeArticleOrEditorialUrl(
   rawUrl: string,
@@ -331,6 +380,7 @@ export function looksLikeArticleOrEditorialUrl(
 ): boolean {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return false;
+  if (/^(?:mailto|tel|sms|javascript|data|blob|file):/i.test(trimmed)) return true;
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
 
   let parsed: URL;
@@ -352,6 +402,8 @@ export function looksLikeArticleOrEditorialUrl(
 
   const pathname = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
   if (pathname === '/') return false;
+
+  if (NON_ENTITY_ASSET_EXTENSION_RE.test(pathname)) return true;
 
   // On person-only scopes, allow official bio/team/faculty/doctor profile pages
   if (options?.personOnly && PERSON_BIO_PATH_ALLOW_RE.test(`${pathname}/`)) {

@@ -2,11 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   Briefcase,
   Check,
-  Code2,
   Crown,
   Download,
   Eye,
   Layers,
+  Lock,
   Play,
   Plus,
   Search,
@@ -24,16 +24,16 @@ import {
   formatShortDateTime,
   normalizeEmailId,
   parseEmailInputList,
-  resolveAvailableUserTypes,
   updateAccessGrant,
 } from '../lib/firestoreStore.ts';
 import {
   diffAccessRights,
   reconcileAccessGrant,
+  resolveAccessRightLevel,
 } from '../shared/accessControl.ts';
 import type {
   AccessGrantRecord,
-  AccessGrantRole,
+  AccessRightLevel,
   HarvestScopeRecord,
   UserType,
 } from '../shared/types.ts';
@@ -46,77 +46,28 @@ interface AdminAccessViewProps {
   onToast: (message: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
-type RolePresetKey = 'viewer' | 'operator' | 'scope_admin' | 'global_admin';
-
-const ROLE_PRESETS: Array<{
-  key: RolePresetKey;
-  role: AccessGrantRole;
+const RIGHT_LEVEL_OPTIONS: Array<{
+  key: AccessRightLevel;
   label: string;
+  shortLabel: string;
   desc: string;
-  canView: boolean;
-  canRun: boolean;
-  canDownload: boolean;
-  allScopes: boolean;
 }> = [
   {
-    key: 'viewer',
-    role: 'viewer',
-    label: 'Scope Viewer',
-    desc: 'View assigned scope(s), harvested leads, dossiers & audit runs',
-    canView: true,
-    canRun: false,
-    canDownload: false,
-    allScopes: false,
+    key: 'full',
+    label: 'Full Access (View + Configure + Run + Export)',
+    shortLabel: 'Full Access',
+    desc: 'View assigned scopes, create/run new scopes end-to-end, enrich leads, and download exports.',
   },
   {
-    key: 'operator',
-    role: 'operator',
-    label: 'Scope Operator (View + Run + Download)',
-    desc: 'View leads, run harvesting batches & download exports for assigned scope(s)',
-    canView: true,
-    canRun: true,
-    canDownload: true,
-    allScopes: false,
-  },
-  {
-    key: 'scope_admin',
-    role: 'admin',
-    label: 'Scope Admin (1 or Multiple Scopes)',
-    desc: 'Administer selected scope(s): edit config, pause/resume, manage gate rules, custom sources & delete leads',
-    canView: true,
-    canRun: true,
-    canDownload: true,
-    allScopes: false,
-  },
-  {
-    key: 'global_admin',
-    role: 'admin',
-    label: 'Super Admin (All Scopes + Full Chat & Code)',
-    desc: 'Full control across all scopes, creating Tech & Business users, AI policy, and code/config changes from chat',
-    canView: true,
-    canRun: true,
-    canDownload: true,
-    allScopes: true,
+    key: 'read_only',
+    label: 'Read-Only Access (View Only)',
+    shortLabel: 'Read-Only Access',
+    desc: 'View assigned scopes, harvested leads, contacts, and audit runs without editing or running pipelines.',
   },
 ];
 
-function getGrantPresetKey(grant: AccessGrantRecord): RolePresetKey {
-  if (grant.role === 'admin') {
-    return grant.allScopes ? 'global_admin' : 'scope_admin';
-  }
-  return grant.role === 'operator' ? 'operator' : 'viewer';
-}
-
-type PersonaAccessKey = 'business_only' | 'tech_only' | 'tech_business' | 'super_admin';
-
-function getGrantPersonaAccessKey(grant: AccessGrantRecord): PersonaAccessKey {
-  if (grant.role === 'admin' && grant.allScopes) return 'super_admin';
-  const types = resolveAvailableUserTypes(grant, false);
-  const hasTech = types.includes('tech');
-  const hasBusiness = types.includes('business');
-  if (hasTech && hasBusiness) return 'tech_business';
-  if (hasTech) return 'tech_only';
-  return 'business_only';
+function isGrantSuperAdmin(grant: Pick<AccessGrantRecord, 'role' | 'allScopes'>): boolean {
+  return grant.role === 'admin' && Boolean(grant.allScopes);
 }
 
 export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
@@ -130,15 +81,10 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
   const [displayName, setDisplayName] = useState('');
   const [notes, setNotes] = useState('');
   const [userType, setUserType] = useState<UserType>('business');
-  const [allowSwitchToBusiness, setAllowSwitchToBusiness] = useState(true);
-  const [role, setRole] = useState<AccessGrantRole>('operator');
-  const [allScopes, setAllScopes] = useState(false);
+  const [accessLevel, setAccessLevel] = useState<AccessRightLevel>('full');
   const [selectedScopeIds, setSelectedScopeIds] = useState<string[]>(() =>
     scopes.map((s) => s.scopeId),
   );
-  const [canView, setCanView] = useState(true);
-  const [canRun, setCanRun] = useState(true);
-  const [canDownload, setCanDownload] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -174,66 +120,48 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
   const singleExistingGrant =
     parsedInput.valid.length === 1 ? matchedExistingGrants[0] || null : null;
 
+  const isFormSuperAdmin = userType === 'super_admin';
+  const effectiveFormRightLevel: AccessRightLevel = isFormSuperAdmin ? 'full' : accessLevel;
+
   const supersedePreview = useMemo(() => {
     if (!singleExistingGrant) return null;
-    const effectiveAllScopes = userType === 'super_admin' || (role === 'admin' && allScopes);
-    const effectiveUserType: UserType = effectiveAllScopes
-      ? 'super_admin'
-      : userType === 'tech'
-        ? 'tech'
-        : 'business';
-    const allowedUserTypes: UserType[] = effectiveAllScopes
-      ? ['super_admin', 'tech', 'business']
-      : effectiveUserType === 'tech'
-        ? allowSwitchToBusiness
-          ? ['tech', 'business']
-          : ['tech']
-        : ['business'];
-
+    const isSuper = userType === 'super_admin';
+    const isFull = isSuper || accessLevel === 'full';
     const reconciled = reconcileAccessGrant(singleExistingGrant, {
       email: singleExistingGrant.email,
       mode: 'supersede',
       displayName,
       notes,
-      role: effectiveAllScopes ? 'admin' : role,
-      userType: effectiveUserType,
-      allowedUserTypes,
+      role: isSuper ? 'admin' : isFull ? 'operator' : 'viewer',
+      userType: isSuper ? 'super_admin' : 'business',
+      allowedUserTypes: isSuper ? ['super_admin', 'business'] : ['business'],
       isActive: true,
-      allScopes: effectiveAllScopes,
-      allowedScopeIds: effectiveAllScopes ? [] : selectedScopeIds,
-      canView: role === 'admin' || effectiveAllScopes ? true : canView || canRun || canDownload,
-      canRun: role === 'admin' || effectiveAllScopes ? true : canRun,
-      canDownload: role === 'admin' || effectiveAllScopes ? true : canDownload,
+      allScopes: isSuper,
+      allowedScopeIds: isSuper ? [] : selectedScopeIds,
+      accessLevel: isFull ? 'full' : 'read_only',
+      canView: true,
+      canRun: isFull,
+      canDownload: isFull,
     });
 
     return diffAccessRights(singleExistingGrant, reconciled, scopeNameById);
   }, [
     singleExistingGrant,
     userType,
-    allowSwitchToBusiness,
-    role,
-    allScopes,
+    accessLevel,
     selectedScopeIds,
-    canView,
-    canRun,
-    canDownload,
     displayName,
     notes,
     scopeNameById,
   ]);
 
   const loadExistingGrantIntoForm = (grant: AccessGrantRecord) => {
-    const isSuper = grant.role === 'admin' && grant.allScopes;
-    const availableTypes = resolveAvailableUserTypes(grant, false);
+    const isSuper = isGrantSuperAdmin(grant);
+    const level = resolveAccessRightLevel(grant);
     setDisplayName(grant.displayName || '');
     setNotes(grant.notes || '');
-    setRole(grant.role);
-    setAllScopes(isSuper);
-    setUserType(isSuper ? 'super_admin' : availableTypes.includes('tech') ? 'tech' : 'business');
-    setAllowSwitchToBusiness(availableTypes.includes('business'));
-    setCanView(grant.role === 'admin' ? true : grant.canView);
-    setCanRun(grant.role === 'admin' ? true : grant.canRun);
-    setCanDownload(grant.role === 'admin' ? true : grant.canDownload);
+    setUserType(isSuper ? 'super_admin' : 'business');
+    setAccessLevel(isSuper ? 'full' : level);
     setSelectedScopeIds(
       isSuper
         ? scopes.map((s) => s.scopeId)
@@ -249,7 +177,7 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
     return [...grants]
       .filter((g) => {
         if (scopeFilterId !== 'ALL') {
-          const isGlobalAdminGrant = g.role === 'admin' && g.allScopes;
+          const isGlobalAdminGrant = isGrantSuperAdmin(g);
           const hasSelectedScope =
             isGlobalAdminGrant ||
             (Array.isArray(g.allowedScopeIds) && g.allowedScopeIds.includes(scopeFilterId));
@@ -271,51 +199,18 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
     return {
       total: grants.length,
       active: active.length,
-      canRun: active.filter((g) => g.role === 'admin' || g.canRun).length,
-      canDownload: active.filter((g) => g.role === 'admin' || g.canDownload).length,
-      admins: active.filter((g) => g.role === 'admin').length + BOOTSTRAP_ADMIN_EMAILS.length,
+      fullAccess: active.filter((g) => resolveAccessRightLevel(g) === 'full').length,
+      readOnly: active.filter((g) => resolveAccessRightLevel(g) === 'read_only').length,
+      superAdmins:
+        active.filter((g) => isGrantSuperAdmin(g)).length + BOOTSTRAP_ADMIN_EMAILS.length,
     };
   }, [grants]);
-
-  const activeFormPresetKey: RolePresetKey =
-    role === 'admin'
-      ? allScopes
-        ? 'global_admin'
-        : 'scope_admin'
-      : role === 'operator'
-        ? 'operator'
-        : 'viewer';
 
   const applyUserType = (nextType: UserType) => {
     setUserType(nextType);
     if (nextType === 'super_admin') {
-      setRole('admin');
-      setAllScopes(true);
-      setCanView(true);
-      setCanRun(true);
-      setCanDownload(true);
-    } else {
-      setAllScopes(false);
-      if (selectedScopeIds.length === 0 && scopes.length > 0) {
-        setSelectedScopeIds(scopes.map((s) => s.scopeId));
-      }
-    }
-  };
-
-  const applyPreset = (presetKey: RolePresetKey) => {
-    const preset = ROLE_PRESETS.find((p) => p.key === presetKey);
-    if (!preset) return;
-    setRole(preset.role);
-    setCanView(preset.canView);
-    setCanRun(preset.canRun);
-    setCanDownload(preset.canDownload);
-    setAllScopes(preset.allScopes);
-    if (presetKey === 'global_admin') {
-      setUserType('super_admin');
-    } else if (userType === 'super_admin') {
-      setUserType('business');
-    }
-    if (!preset.allScopes && selectedScopeIds.length === 0 && scopes.length > 0) {
+      setAccessLevel('full');
+    } else if (selectedScopeIds.length === 0 && scopes.length > 0) {
       setSelectedScopeIds(scopes.map((s) => s.scopeId));
     }
   };
@@ -336,43 +231,27 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
       onToast(`Invalid email format: ${parsedInput.invalid.join(', ')}`, 'error');
       return;
     }
-    const effectiveAllScopes = userType === 'super_admin' || (role === 'admin' && allScopes);
-    if (!effectiveAllScopes && selectedScopeIds.length === 0) {
-      onToast(
-        role === 'admin'
-          ? 'Select at least one harvest scope or choose Super Admin (All Scopes).'
-          : 'Select at least one harvest scope for this user.',
-        'error',
-      );
+    const isSuper = userType === 'super_admin';
+    if (!isSuper && selectedScopeIds.length === 0) {
+      onToast('Select at least one harvest scope for Business View users.', 'error');
       return;
     }
 
     setSubmitting(true);
     try {
-      const effectiveUserType: UserType = effectiveAllScopes
-        ? 'super_admin'
-        : userType === 'tech'
-          ? 'tech'
-          : 'business';
-      const allowedUserTypes: UserType[] = effectiveAllScopes
-        ? ['super_admin', 'tech', 'business']
-        : effectiveUserType === 'tech'
-          ? allowSwitchToBusiness
-            ? ['tech', 'business']
-            : ['tech']
-          : ['business'];
+      const isFull = isSuper || accessLevel === 'full';
       const result = await bulkSaveAccessGrants({
         emails: parsedInput.valid,
         displayName,
-        role: effectiveAllScopes ? 'admin' : role,
-        userType: effectiveUserType,
-        allowedUserTypes,
+        role: isSuper ? 'admin' : isFull ? 'operator' : 'viewer',
+        userType: isSuper ? 'super_admin' : 'business',
+        allowedUserTypes: isSuper ? ['super_admin', 'business'] : ['business'],
         isActive: true,
-        allScopes: effectiveAllScopes,
-        allowedScopeIds: effectiveAllScopes ? [] : selectedScopeIds,
-        canView: role === 'admin' || effectiveAllScopes ? true : canView || canRun || canDownload,
-        canRun: role === 'admin' || effectiveAllScopes ? true : canRun,
-        canDownload: role === 'admin' || effectiveAllScopes ? true : canDownload,
+        allScopes: isSuper,
+        allowedScopeIds: isSuper ? [] : selectedScopeIds,
+        canView: true,
+        canRun: isFull,
+        canDownload: isFull,
         notes,
         grantedByEmail: currentUserEmail,
         grantedByUid: currentUserUid,
@@ -396,33 +275,16 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
     }
   };
 
-  const handleToggleFlag = async (
-    grant: AccessGrantRecord,
-    field: 'canView' | 'canRun' | 'canDownload' | 'isActive',
-  ) => {
-    if (grant.role === 'admin' && field !== 'isActive') {
-      onToast('Admin role always includes View, Run, and Download rights.', 'info');
-      return;
-    }
+  const handleToggleActive = async (grant: AccessGrantRecord) => {
     setBusyEmail(grant.email);
     try {
-      const nextVal = !grant[field];
-      const patch: Partial<AccessGrantRecord> = { [field]: nextVal };
-      if ((field === 'canRun' || field === 'canDownload') && nextVal) {
-        patch.canView = true;
-      }
-      if (field === 'canView' && !nextVal) {
-        patch.canRun = false;
-        patch.canDownload = false;
-      }
-      if (field === 'canRun' && grant.role !== 'admin') {
-        patch.role = nextVal ? 'operator' : 'viewer';
-      }
-      await updateAccessGrant(grant.email, patch, {
-        email: currentUserEmail,
-        uid: currentUserUid,
-      });
-      onToast(`Updated rights for ${grant.email}.`, 'success');
+      const nextVal = !grant.isActive;
+      await updateAccessGrant(
+        grant.email,
+        { isActive: nextVal },
+        { email: currentUserEmail, uid: currentUserUid },
+      );
+      onToast(`${nextVal ? 'Restored' : 'Paused'} access for ${grant.email}.`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to update access.', 'error');
     } finally {
@@ -430,110 +292,54 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
     }
   };
 
-  const handleRoleChange = async (grant: AccessGrantRecord, nextPresetKey: RolePresetKey) => {
+  const handleRightLevelChange = async (
+    grant: AccessGrantRecord,
+    nextLevel: AccessRightLevel,
+  ) => {
+    if (isGrantSuperAdmin(grant)) {
+      onToast('Super Admin View always carries Full Access across all scopes.', 'info');
+      return;
+    }
     setBusyEmail(grant.email);
     try {
-      const preset = ROLE_PRESETS.find((p) => p.key === nextPresetKey);
-      if (!preset) return;
-
-      if (nextPresetKey === 'global_admin') {
-        await updateAccessGrant(
-          grant.email,
-          {
-            role: 'admin',
-            userType: 'super_admin',
-            allScopes: true,
-            allowedScopeIds: [],
-            canView: true,
-            canRun: true,
-            canDownload: true,
-          },
-          { email: currentUserEmail, uid: currentUserUid },
-        );
-        onToast(`${grant.email} updated to Super Admin (All Scopes + Code & Chat).`, 'success');
-      } else if (nextPresetKey === 'scope_admin') {
-        const nextAllowed =
-          grant.allowedScopeIds.length > 0
-            ? grant.allowedScopeIds
-            : scopes.map((s) => s.scopeId);
-        const preservedType: UserType = grant.userType === 'tech' ? 'tech' : 'business';
-        await updateAccessGrant(
-          grant.email,
-          {
-            role: 'admin',
-            userType: preservedType,
-            allScopes: false,
-            allowedScopeIds: nextAllowed,
-            canView: true,
-            canRun: true,
-            canDownload: true,
-          },
-          { email: currentUserEmail, uid: currentUserUid },
-        );
-        onToast(`${grant.email} updated to Scope Admin. Choose specific scopes anytime via Edit scopes.`, 'success');
-        if (grant.allScopes && scopes.length > 1) {
-          setEditingScopesFor({
-            ...grant,
-            role: 'admin',
-            userType: preservedType,
-            allScopes: false,
-            allowedScopeIds: nextAllowed,
-          });
-          setEditAllScopes(false);
-          setEditScopeIds(nextAllowed);
-        }
-      } else {
-        const nextAllowed =
-          grant.allowedScopeIds.length > 0
-            ? grant.allowedScopeIds
-            : scopes.slice(0, 1).map((s) => s.scopeId);
-        const preservedType: UserType = grant.userType === 'tech' ? 'tech' : 'business';
-        await updateAccessGrant(
-          grant.email,
-          {
-            role: preset.role,
-            userType: preservedType,
-            allScopes: false,
-            allowedScopeIds: nextAllowed,
-            canView: true,
-            canRun: preset.canRun,
-            canDownload: preset.canDownload,
-          },
-          { email: currentUserEmail, uid: currentUserUid },
-        );
-        onToast(`${grant.email} updated to ${preset.label} (scope-assigned).`, 'success');
-        if (grant.allScopes && scopes.length > 1) {
-          setEditingScopesFor({
-            ...grant,
-            role: preset.role,
-            userType: preservedType,
-            allScopes: false,
-            allowedScopeIds: nextAllowed,
-          });
-          setEditAllScopes(false);
-          setEditScopeIds(nextAllowed);
-        }
-      }
+      const isFull = nextLevel === 'full';
+      await updateAccessGrant(
+        grant.email,
+        {
+          role: isFull ? 'operator' : 'viewer',
+          userType: 'business',
+          allowedUserTypes: ['business'],
+          allScopes: false,
+          canView: true,
+          canRun: isFull,
+          canDownload: isFull,
+        },
+        { email: currentUserEmail, uid: currentUserUid },
+      );
+      onToast(
+        `${grant.email} updated to ${isFull ? 'Full Access' : 'Read-Only Access'}.`,
+        'success',
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to change role.', 'error');
+      onToast(err instanceof Error ? err.message : 'Failed to update access level.', 'error');
     } finally {
       setBusyEmail(null);
     }
   };
 
-  const handlePersonaAccessChange = async (
+  const handlePersonaChange = async (
     grant: AccessGrantRecord,
-    nextKey: PersonaAccessKey,
+    nextPersona: 'business' | 'super_admin',
   ) => {
     setBusyEmail(grant.email);
     try {
-      if (nextKey === 'super_admin') {
+      if (nextPersona === 'super_admin') {
         await updateAccessGrant(
           grant.email,
           {
             role: 'admin',
             userType: 'super_admin',
-            allowedUserTypes: ['super_admin', 'tech', 'business'],
+            allowedUserTypes: ['super_admin', 'business'],
             allScopes: true,
             allowedScopeIds: [],
             canView: true,
@@ -542,39 +348,42 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
           },
           { email: currentUserEmail, uid: currentUserUid },
         );
-        onToast(`${grant.email} set to Super Admin (can switch across all 3 roles).`, 'success');
+        onToast(`${grant.email} set to Super Admin View (Full Access · All Scopes).`, 'success');
       } else {
         const nextAllowed =
           grant.allowedScopeIds.length > 0
             ? grant.allowedScopeIds
             : scopes.slice(0, 1).map((s) => s.scopeId);
-        const allowedUserTypes: UserType[] =
-          nextKey === 'tech_business'
-            ? ['tech', 'business']
-            : nextKey === 'tech_only'
-              ? ['tech']
-              : ['business'];
-        const nextUserType: UserType = allowedUserTypes.includes('tech') ? 'tech' : 'business';
         await updateAccessGrant(
           grant.email,
           {
-            userType: nextUserType,
-            allowedUserTypes,
+            role: 'operator',
+            userType: 'business',
+            allowedUserTypes: ['business'],
             allScopes: false,
             allowedScopeIds: nextAllowed,
+            canView: true,
+            canRun: true,
+            canDownload: true,
           },
           { email: currentUserEmail, uid: currentUserUid },
         );
-        const label =
-          nextKey === 'tech_business'
-            ? 'Tech + Business (Switchable)'
-            : nextKey === 'tech_only'
-              ? 'Tech User only (Code + Chat)'
-              : 'Business User only (Live App)';
-        onToast(`${grant.email} set to ${label}.`, 'success');
+        onToast(`${grant.email} set to Business View (Full Access).`, 'success');
+        if (grant.allScopes && scopes.length > 1) {
+          setEditingScopesFor({
+            ...grant,
+            role: 'operator',
+            userType: 'business',
+            allowedUserTypes: ['business'],
+            allScopes: false,
+            allowedScopeIds: nextAllowed,
+          });
+          setEditAllScopes(false);
+          setEditScopeIds(nextAllowed);
+        }
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to update role access.', 'error');
+      onToast(err instanceof Error ? err.message : 'Failed to update persona view.', 'error');
     } finally {
       setBusyEmail(null);
     }
@@ -582,7 +391,7 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
 
   const openScopeEditor = (grant: AccessGrantRecord) => {
     setEditingScopesFor(grant);
-    setEditAllScopes(grant.role === 'admin' && grant.allScopes);
+    setEditAllScopes(isGrantSuperAdmin(grant));
     setEditScopeIds(
       grant.allowedScopeIds.length > 0
         ? grant.allowedScopeIds
@@ -592,14 +401,9 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
 
   const handleSaveScopeEditor = async () => {
     if (!editingScopesFor) return;
-    const effectiveAllScopes = editingScopesFor.role === 'admin' && editAllScopes;
+    const effectiveAllScopes = isGrantSuperAdmin(editingScopesFor) && editAllScopes;
     if (!effectiveAllScopes && editScopeIds.length === 0) {
-      onToast(
-        editingScopesFor.role === 'admin'
-          ? 'Select at least one scope or enable All Scopes.'
-          : 'Select at least one scope for this user.',
-        'error',
-      );
+      onToast('Select at least one scope for this user.', 'error');
       return;
     }
     setBusyEmail(editingScopesFor.email);
@@ -612,13 +416,7 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
         },
         { email: currentUserEmail, uid: currentUserUid },
       );
-      const adminNote =
-        editingScopesFor.role === 'admin'
-          ? effectiveAllScopes
-            ? ' (Global Admin)'
-            : ` (Scope Admin for ${editScopeIds.length} scope${editScopeIds.length === 1 ? '' : 's'})`
-          : '';
-      onToast(`Scope access updated for ${editingScopesFor.email}${adminNote}.`, 'success');
+      onToast(`Scope access updated for ${editingScopesFor.email}.`, 'success');
       setEditingScopesFor(null);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to update scopes.', 'error');
@@ -702,36 +500,36 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Header Summary Strip */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
+      <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-5">
+        <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-xs font-medium text-[#5A189A]">
               <ShieldCheck className="w-4 h-4" />
               <span>Team Access &amp; Permissions</span>
             </div>
-            <h2 className="mt-1 text-lg sm:text-xl font-semibold text-slate-900">
+            <h1 className="mt-1 text-xl sm:text-2xl font-bold text-[#1A1A1A]">
               Admin Access Control
-            </h2>
-            <p className="mt-0.5 text-sm text-slate-500">
+            </h1>
+            <p className="mt-0.5 text-xs sm:text-sm text-[#5C6470] max-w-2xl">
               Authorize teammates by Google email ID so they immediately see existing harvested leads, run batches, and download reports for assigned scopes.
             </p>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-3 shrink-0">
-            <div className="border border-slate-200 rounded-lg px-3 py-2 bg-slate-50">
-              <div className="text-[11px] text-slate-500">Active Grants</div>
-              <div className="text-lg font-semibold tabular-nums text-slate-900">{stats.active}</div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
+            <div className="border border-[#E5E7EB] rounded-md px-3 py-2 bg-[#F9FAFB]">
+              <div className="text-[11px] text-[#5C6470]">Active Grants</div>
+              <div className="text-lg font-bold font-mono tabular-nums text-[#1A1A1A]">{stats.active}</div>
             </div>
-            <div className="border border-slate-200 rounded-lg px-3 py-2 bg-slate-50">
-              <div className="text-[11px] text-slate-500">Can Run</div>
-              <div className="text-lg font-semibold tabular-nums text-slate-900">{stats.canRun}</div>
+            <div className="border border-[#E5E7EB] rounded-md px-3 py-2 bg-[#F9FAFB]">
+              <div className="text-[11px] text-[#5C6470]">Full Access</div>
+              <div className="text-lg font-bold font-mono tabular-nums text-[#5A189A]">{stats.fullAccess}</div>
             </div>
-            <div className="border border-slate-200 rounded-lg px-3 py-2 bg-slate-50">
-              <div className="text-[11px] text-slate-500">Can Download</div>
-              <div className="text-lg font-semibold tabular-nums text-slate-900">{stats.canDownload}</div>
+            <div className="border border-[#E5E7EB] rounded-md px-3 py-2 bg-[#F9FAFB]">
+              <div className="text-[11px] text-[#5C6470]">Read-Only</div>
+              <div className="text-lg font-bold font-mono tabular-nums text-[#374151]">{stats.readOnly}</div>
             </div>
-            <div className="border border-slate-200 rounded-lg px-3 py-2 bg-slate-50">
-              <div className="text-[11px] text-slate-500">Admins</div>
-              <div className="text-lg font-semibold tabular-nums text-[#5A189A]">{stats.admins}</div>
+            <div className="border border-[#E5E7EB] rounded-md px-3 py-2 bg-[#F9FAFB]">
+              <div className="text-[11px] text-[#5C6470]">Super Admins</div>
+              <div className="text-lg font-bold font-mono tabular-nums text-[#5A189A]">{stats.superAdmins}</div>
             </div>
           </div>
         </div>
@@ -742,7 +540,7 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
         {/* Grant / Invite Form */}
         <form
           onSubmit={handleGrantSubmit}
-          className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4"
+          className="xl:col-span-5 bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-5 space-y-4"
         >
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div className="flex items-center gap-2">
@@ -797,9 +595,14 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                   </button>
                 </div>
                 <p className="text-[11px] text-amber-800 leading-snug">
-                  Current: <strong>{singleExistingGrant.role === 'admin' && singleExistingGrant.allScopes ? 'Super Admin' : singleExistingGrant.role === 'admin' ? 'Scope Admin' : singleExistingGrant.role === 'operator' ? 'Operator' : 'Viewer'}</strong>
+                  Current:{' '}
+                  <strong>
+                    {isGrantSuperAdmin(singleExistingGrant)
+                      ? 'Super Admin View (Full Access)'
+                      : `Business View (${resolveAccessRightLevel(singleExistingGrant) === 'full' ? 'Full Access' : 'Read-Only Access'})`}
+                  </strong>
                   {' · '}
-                  {singleExistingGrant.allScopes && singleExistingGrant.role === 'admin'
+                  {isGrantSuperAdmin(singleExistingGrant)
                     ? 'All Scopes'
                     : `${singleExistingGrant.allowedScopeIds.length} scope(s)`}
                   {' · '}
@@ -843,30 +646,24 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
             </div>
           </div>
 
-          {/* User Type Selector (Business User / Tech User / Super Admin) */}
+          {/* Persona View Selector (2 Views Only: Business View & Super Admin View) */}
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              User Type <span className="text-rose-600">*</span>
+              Persona View <span className="text-rose-600">*</span>
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {(
                 [
                   {
                     key: 'business' as UserType,
-                    label: 'Business User',
-                    desc: 'Live app on assigned scopes, plus add & run own new scopes',
+                    label: 'Business View',
+                    desc: 'Operate assigned scopes plus create & run own new scopes end-to-end.',
                     icon: Briefcase,
                   },
                   {
-                    key: 'tech' as UserType,
-                    label: 'Tech User',
-                    desc: 'Edit code/files & app behavior via Vantage',
-                    icon: Code2,
-                  },
-                  {
                     key: 'super_admin' as UserType,
-                    label: 'Super Admin',
-                    desc: 'All scopes, team access & code via Vantage',
+                    label: 'Super Admin View',
+                    desc: 'Full control across all scopes, team access, AI settings, & technical logs.',
                     icon: Crown,
                   },
                 ] as const
@@ -878,7 +675,7 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                     key={item.key}
                     type="button"
                     onClick={() => applyUserType(item.key)}
-                    className={`rounded-lg border p-2.5 text-left transition ${
+                    className={`rounded-lg border p-3 text-left transition ${
                       active
                         ? 'border-[#5A189A] bg-[#5A189A]/5 ring-1 ring-[#5A189A]/20'
                         : 'border-slate-200 bg-white hover:border-slate-300'
@@ -893,202 +690,102 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                 );
               })}
             </div>
-            {userType === 'tech' && (
-              <label className="mt-2 flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-2.5 py-2 text-xs text-indigo-900 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={allowSwitchToBusiness}
-                  onChange={(e) => setAllowSwitchToBusiness(e.target.checked)}
-                  className="accent-[#5A189A]"
-                />
-                <span>
-                  Allow switching between <strong>Tech User</strong> and <strong>Business User</strong> modes
-                </span>
-              </label>
-            )}
-            {userType === 'super_admin' && (
+            {isFormSuperAdmin && (
               <p className="mt-2 text-[11px] text-[#5A189A] bg-[#5A189A]/5 border border-[#5A189A]/20 rounded-lg px-2.5 py-1.5">
-                Super Admin holds access to all 3 working roles and can switch freely between Super Admin, Tech User, and Business User.
+                Super Admin View holds Full Access across all scopes and can toggle between Super Admin View and Business View.
               </p>
             )}
           </div>
 
-          {/* Role Preset Selector */}
+          {/* Access Right Type Selector (2 Types Only: Full Access & Read-Only Access) */}
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              Scope Permission Level
+              Access Right Type <span className="text-rose-600">*</span>
             </label>
             <div className="grid grid-cols-1 gap-2">
-              {ROLE_PRESETS.filter((preset) =>
-                userType === 'super_admin' ? preset.key === 'global_admin' : preset.key !== 'global_admin',
-              ).map((preset) => {
-                const active = activeFormPresetKey === preset.key;
+              {RIGHT_LEVEL_OPTIONS.map((opt) => {
+                const disabledOpt = isFormSuperAdmin && opt.key === 'read_only';
+                const active = effectiveFormRightLevel === opt.key;
                 return (
                   <button
-                    key={preset.key}
+                    key={opt.key}
                     type="button"
-                    onClick={() => applyPreset(preset.key)}
-                    className={`text-left rounded-lg border p-2.5 transition ${
+                    disabled={disabledOpt}
+                    onClick={() => setAccessLevel(opt.key)}
+                    className={`text-left rounded-lg border p-2.5 transition disabled:opacity-45 disabled:cursor-not-allowed ${
                       active
                         ? 'border-[#5A189A] bg-[#5A189A]/5'
                         : 'border-slate-200 hover:border-slate-300 bg-white'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-900">{preset.label}</span>
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                        {opt.key === 'full' ? (
+                          <Check className="w-3.5 h-3.5 text-[#5A189A]" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-slate-500" />
+                        )}
+                        {opt.label}
+                      </span>
                       {active && <Check className="w-4 h-4 text-[#5A189A] shrink-0" />}
                     </div>
-                    <p className="mt-0.5 text-[11px] text-slate-500">{preset.desc}</p>
+                    <p className="mt-0.5 text-[11px] text-slate-500">{opt.desc}</p>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Granular Rights Checkboxes */}
+          {/* Included Capabilities Summary */}
           <div className="border-t border-slate-100 pt-3">
-            <label className="block text-xs font-medium text-slate-700 mb-2">
-              Granular Permissions
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              <label
-                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs font-medium cursor-pointer ${
-                  canView || role === 'admin'
-                    ? 'border-emerald-300 bg-emerald-50/70 text-emerald-900'
-                    : 'border-slate-200 text-slate-600'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={role === 'admin' ? true : canView}
-                  disabled={role === 'admin'}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setCanView(checked);
-                    if (!checked) {
-                      setCanRun(false);
-                      setCanDownload(false);
-                    }
-                  }}
-                  className="accent-[#5A189A]"
-                />
+            <div className="grid grid-cols-3 gap-2 text-xs font-medium">
+              <div className="flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50/70 text-emerald-900 px-2.5 py-2">
                 <Eye className="w-3.5 h-3.5 shrink-0" />
                 <span>View</span>
-              </label>
-
-              <label
-                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs font-medium cursor-pointer ${
-                  canRun || role === 'admin'
+              </div>
+              <div
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 ${
+                  effectiveFormRightLevel === 'full'
                     ? 'border-[#5A189A]/40 bg-[#5A189A]/5 text-[#5A189A]'
-                    : 'border-slate-200 text-slate-600'
+                    : 'border-slate-200 bg-slate-50 text-slate-400'
                 }`}
               >
-                <input
-                  type="checkbox"
-                  checked={role === 'admin' ? true : canRun}
-                  disabled={role === 'admin'}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setCanRun(checked);
-                    if (checked) {
-                      setCanView(true);
-                      if (role === 'viewer') setRole('operator');
-                    } else if (role === 'operator') {
-                      setRole('viewer');
-                    }
-                  }}
-                  className="accent-[#5A189A]"
-                />
                 <Play className="w-3.5 h-3.5 shrink-0" />
-                <span>Run</span>
-              </label>
-
-              <label
-                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs font-medium cursor-pointer ${
-                  canDownload || role === 'admin'
+                <span>Run &amp; Edit</span>
+              </div>
+              <div
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 ${
+                  effectiveFormRightLevel === 'full'
                     ? 'border-sky-300 bg-sky-50/70 text-sky-900'
-                    : 'border-slate-200 text-slate-600'
+                    : 'border-slate-200 bg-slate-50 text-slate-400'
                 }`}
               >
-                <input
-                  type="checkbox"
-                  checked={role === 'admin' ? true : canDownload}
-                  disabled={role === 'admin'}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setCanDownload(checked);
-                    if (checked) setCanView(true);
-                  }}
-                  className="accent-[#5A189A]"
-                />
                 <Download className="w-3.5 h-3.5 shrink-0" />
                 <span>Download</span>
-              </label>
+              </div>
             </div>
           </div>
 
-          {/* Scope Assignment (All Scopes reserved for Global Admin; all other roles are scope-assigned) */}
+          {/* Scope Assignment */}
           <div className="border-t border-slate-100 pt-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-medium text-slate-700">
                 Harvest Scope Access
               </label>
               <span className="text-[11px] text-slate-500">
-                {role === 'admin' && allScopes
+                {isFormSuperAdmin
                   ? `All scopes (${scopes.length})`
                   : `${selectedScopeIds.length} of ${scopes.length} selected`}
               </span>
             </div>
 
-            {role === 'admin' ? (
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAllScopes(false);
-                    if (userType === 'super_admin') setUserType('business');
-                    if (selectedScopeIds.length === 0 && scopes.length > 0) {
-                      setSelectedScopeIds(scopes.map((s) => s.scopeId));
-                    }
-                  }}
-                  className={`rounded-lg border px-2.5 py-2 text-xs font-medium text-left transition ${
-                    !allScopes
-                      ? 'border-[#5A189A] bg-[#5A189A]/5 text-[#5A189A]'
-                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
-                  }`}
-                >
-                  Specific Scopes (Scope Admin)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAllScopes(true);
-                    setUserType('super_admin');
-                  }}
-                  className={`rounded-lg border px-2.5 py-2 text-xs font-medium text-left transition ${
-                    allScopes
-                      ? 'border-[#5A189A] bg-[#5A189A]/5 text-[#5A189A]'
-                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
-                  }`}
-                >
-                  All Scopes (Global Admin)
-                </button>
-              </div>
-            ) : (
+            {isFormSuperAdmin && (
               <p className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
-                Only <strong className="text-slate-700">Global Admin</strong> has All Scopes rights. Choose the exact harvest scope(s) this user can access below.
+                <strong className="text-slate-700">Super Admin View</strong> grants access to all current and future scopes.
               </p>
             )}
 
-            {role === 'admin' && (
-              <p className="text-[11px] text-slate-500">
-                {allScopes
-                  ? 'Global Admin can manage every scope, AI model settings, and enable scope-level access for teammates.'
-                  : 'Scope Admin can configure, pause, manage rules & sources, and delete leads only within the selected scope(s).'}
-              </p>
-            )}
-
-            {!(role === 'admin' && allScopes) && (
+            {!isFormSuperAdmin && (
               <div className="space-y-1.5">
                 {scopes.length > 0 && (
                   <div className="flex items-center justify-between text-[11px]">
@@ -1342,11 +1039,9 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                         <th className="py-2.5 px-4">User</th>
-                        <th className="py-2.5 px-3">Role</th>
+                        <th className="py-2.5 px-3">Persona View &amp; Rights</th>
                         <th className="py-2.5 px-3">Scopes</th>
-                        <th className="py-2.5 px-2 text-center">View</th>
-                        <th className="py-2.5 px-2 text-center">Run</th>
-                        <th className="py-2.5 px-2 text-center">Download</th>
+                        <th className="py-2.5 px-3 text-center">Capabilities</th>
                         <th className="py-2.5 px-3 text-right">Actions</th>
                       </tr>
                     </thead>
@@ -1354,6 +1049,8 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                       {sortedGrants.map((grant) => {
                         const isBusy = busyEmail === grant.email;
                         const isSelf = normalizeEmailId(currentUserEmail) === grant.email;
+                        const isSuper = isGrantSuperAdmin(grant);
+                        const level = isSuper ? 'full' : resolveAccessRightLevel(grant);
                         return (
                           <tr
                             key={grant.email}
@@ -1373,43 +1070,44 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                                 Updated {formatShortDateTime(grant.updatedAt)}
                               </div>
                             </td>
-                            <td className="py-3 px-3 align-top space-y-1.5">
+                            <td className="py-3 px-3 align-top space-y-1.5 min-w-[180px]">
                               <select
-                                value={getGrantPresetKey(grant)}
+                                value={isSuper ? 'super_admin' : 'business'}
                                 disabled={isBusy || isSelf}
+                                aria-label={`Persona view for ${grant.email}`}
                                 onChange={(e) =>
-                                  handleRoleChange(grant, e.target.value as RolePresetKey)
+                                  handlePersonaChange(
+                                    grant,
+                                    e.target.value as 'business' | 'super_admin',
+                                  )
                                 }
-                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-[#5A189A] focus:outline-none disabled:opacity-50"
+                                className={`w-full rounded-md border px-2 py-1 text-xs font-semibold focus:border-[#5A189A] focus:outline-none disabled:opacity-50 ${
+                                  isSuper
+                                    ? 'border-[#5A189A]/30 bg-[#5A189A]/10 text-[#5A189A]'
+                                    : 'border-slate-300 bg-white text-slate-800'
+                                }`}
                               >
-                                <option value="viewer">Viewer</option>
-                                <option value="operator">Operator</option>
-                                <option value="scope_admin">Scope Admin</option>
-                                <option value="global_admin">Super Admin</option>
+                                <option value="business">Business View</option>
+                                <option value="super_admin">Super Admin View</option>
                               </select>
                               <select
-                                value={getGrantPersonaAccessKey(grant)}
-                                disabled={isBusy || isSelf}
-                                aria-label={`Switchable role access for ${grant.email}`}
+                                value={level}
+                                disabled={isBusy || isSelf || isSuper}
+                                aria-label={`Access right type for ${grant.email}`}
                                 onChange={(e) =>
-                                  handlePersonaAccessChange(
+                                  handleRightLevelChange(
                                     grant,
-                                    e.target.value as PersonaAccessKey,
+                                    e.target.value as AccessRightLevel,
                                   )
                                 }
                                 className={`w-full rounded-md border px-2 py-1 text-[11px] font-semibold focus:border-[#5A189A] focus:outline-none disabled:opacity-50 ${
-                                  getGrantPersonaAccessKey(grant) === 'super_admin'
-                                    ? 'border-[#5A189A]/30 bg-[#5A189A]/10 text-[#5A189A]'
-                                    : getGrantPersonaAccessKey(grant) === 'tech_only' ||
-                                        getGrantPersonaAccessKey(grant) === 'tech_business'
-                                      ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                                  level === 'full'
+                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                    : 'border-slate-200 bg-slate-50 text-slate-700'
                                 }`}
                               >
-                                <option value="business_only">Business Only (Live App)</option>
-                                <option value="tech_only">Tech Only (Code + Chat)</option>
-                                <option value="tech_business">Tech + Business (Switchable)</option>
-                                <option value="super_admin">Super Admin (All 3 Roles)</option>
+                                <option value="full">Full Access</option>
+                                <option value="read_only">Read-Only Access</option>
                               </select>
                             </td>
                             <td className="py-3 px-3 align-top max-w-[190px]">
@@ -1423,57 +1121,33 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                                 Edit scopes
                               </button>
                             </td>
-                            <td className="py-3 px-2 text-center align-top">
-                              <button
-                                type="button"
-                                disabled={isBusy || grant.role === 'admin'}
-                                onClick={() => handleToggleFlag(grant, 'canView')}
-                                title="Toggle Scope View right"
-                                className={`inline-flex items-center justify-center w-7 h-7 rounded-md border transition ${
-                                  grant.role === 'admin' || grant.canView
-                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                                    : 'border-slate-200 bg-white text-slate-300 hover:text-slate-500'
-                                } disabled:opacity-60`}
+                            <td className="py-3 px-3 text-center align-top">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold ${
+                                  level === 'full'
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                                }`}
                               >
-                                <Eye className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                            <td className="py-3 px-2 text-center align-top">
-                              <button
-                                type="button"
-                                disabled={isBusy || grant.role === 'admin'}
-                                onClick={() => handleToggleFlag(grant, 'canRun')}
-                                title="Toggle Pipeline Run right"
-                                className={`inline-flex items-center justify-center w-7 h-7 rounded-md border transition ${
-                                  grant.role === 'admin' || grant.canRun
-                                    ? 'border-[#5A189A]/40 bg-[#5A189A]/10 text-[#5A189A]'
-                                    : 'border-slate-200 bg-white text-slate-300 hover:text-slate-500'
-                                } disabled:opacity-60`}
-                              >
-                                <Play className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                            <td className="py-3 px-2 text-center align-top">
-                              <button
-                                type="button"
-                                disabled={isBusy || grant.role === 'admin'}
-                                onClick={() => handleToggleFlag(grant, 'canDownload')}
-                                title="Toggle Export / Download right"
-                                className={`inline-flex items-center justify-center w-7 h-7 rounded-md border transition ${
-                                  grant.role === 'admin' || grant.canDownload
-                                    ? 'border-sky-300 bg-sky-50 text-sky-700'
-                                    : 'border-slate-200 bg-white text-slate-300 hover:text-slate-500'
-                                } disabled:opacity-60`}
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                              </button>
+                                {level === 'full' ? (
+                                  <>
+                                    <Check className="w-3 h-3" />
+                                    View · Run · Export
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="w-3 h-3" />
+                                    View Only
+                                  </>
+                                )}
+                              </span>
                             </td>
                             <td className="py-3 px-3 text-right align-top whitespace-nowrap">
                               <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   disabled={isBusy || isSelf}
-                                  onClick={() => handleToggleFlag(grant, 'isActive')}
+                                  onClick={() => handleToggleActive(grant)}
                                   className={`rounded-md border px-2 py-1 text-xs font-medium transition disabled:opacity-40 ${
                                     grant.isActive
                                       ? 'border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1516,6 +1190,8 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                   {sortedGrants.map((grant) => {
                     const isBusy = busyEmail === grant.email;
                     const isSelf = normalizeEmailId(currentUserEmail) === grant.email;
+                    const isSuper = isGrantSuperAdmin(grant);
+                    const level = isSuper ? 'full' : resolveAccessRightLevel(grant);
                     return (
                       <div
                         key={grant.email}
@@ -1534,30 +1210,32 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                           </div>
                           <div className="flex flex-col gap-1.5 shrink-0">
                             <select
-                              value={getGrantPresetKey(grant)}
+                              value={isSuper ? 'super_admin' : 'business'}
                               disabled={isBusy || isSelf}
                               onChange={(e) =>
-                                handleRoleChange(grant, e.target.value as RolePresetKey)
+                                handlePersonaChange(
+                                  grant,
+                                  e.target.value as 'business' | 'super_admin',
+                                )
                               }
                               className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
                             >
-                              <option value="viewer">Viewer</option>
-                              <option value="operator">Operator</option>
-                              <option value="scope_admin">Scope Admin</option>
-                              <option value="global_admin">Super Admin</option>
+                              <option value="business">Business View</option>
+                              <option value="super_admin">Super Admin View</option>
                             </select>
                             <select
-                              value={getGrantPersonaAccessKey(grant)}
-                              disabled={isBusy || isSelf}
+                              value={level}
+                              disabled={isBusy || isSelf || isSuper}
                               onChange={(e) =>
-                                handlePersonaAccessChange(grant, e.target.value as PersonaAccessKey)
+                                handleRightLevelChange(
+                                  grant,
+                                  e.target.value as AccessRightLevel,
+                                )
                               }
                               className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-700"
                             >
-                              <option value="business_only">Business Only</option>
-                              <option value="tech_only">Tech Only</option>
-                              <option value="tech_business">Tech + Business</option>
-                              <option value="super_admin">Super Admin (All 3)</option>
+                              <option value="full">Full Access</option>
+                              <option value="read_only">Read-Only Access</option>
                             </select>
                           </div>
                         </div>
@@ -1574,48 +1252,6 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
-                          <button
-                            type="button"
-                            disabled={isBusy || grant.role === 'admin'}
-                            onClick={() => handleToggleFlag(grant, 'canView')}
-                            className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-medium ${
-                              grant.role === 'admin' || grant.canView
-                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                                : 'border-slate-200 text-slate-500'
-                            }`}
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            View
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy || grant.role === 'admin'}
-                            onClick={() => handleToggleFlag(grant, 'canRun')}
-                            className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-medium ${
-                              grant.role === 'admin' || grant.canRun
-                                ? 'border-[#5A189A]/40 bg-[#5A189A]/10 text-[#5A189A]'
-                                : 'border-slate-200 text-slate-500'
-                            }`}
-                          >
-                            <Play className="w-3.5 h-3.5" />
-                            Run
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy || grant.role === 'admin'}
-                            onClick={() => handleToggleFlag(grant, 'canDownload')}
-                            className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-medium ${
-                              grant.role === 'admin' || grant.canDownload
-                                ? 'border-sky-300 bg-sky-50 text-sky-800'
-                                : 'border-slate-200 text-slate-500'
-                            }`}
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            Download
-                          </button>
-                        </div>
-
                         <div className="flex items-center justify-between pt-1">
                           <span className="text-[11px] text-slate-400">
                             {grant.isActive ? 'Active' : 'Suspended'} ·{' '}
@@ -1625,7 +1261,7 @@ export const AdminAccessView: React.FC<AdminAccessViewProps> = ({
                             <button
                               type="button"
                               disabled={isBusy || isSelf}
-                              onClick={() => handleToggleFlag(grant, 'isActive')}
+                              onClick={() => handleToggleActive(grant)}
                               className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 disabled:opacity-40"
                             >
                               {grant.isActive ? 'Pause' : 'Restore'}

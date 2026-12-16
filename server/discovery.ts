@@ -8,9 +8,16 @@ import {
   extractPrimaryNameSegment,
   looksLikeArticleOrGenericTitle,
   looksLikeBareInstitutionName,
+  looksLikeUrlOrLinkLabel,
   matchPersonRoleToCategories,
+  sanitizeExtractedEntityName,
   scopeExplicitlyTargetsMediaPublishers,
 } from '../src/shared/scopeMode.ts';
+import {
+  mergeCompetitorTags,
+  parseCompetitorEntry,
+  type ParsedCompetitor,
+} from '../src/shared/competitors.ts';
 import type {
   AiEvaluationMode,
   CustomSourceRecord,
@@ -29,6 +36,7 @@ import {
 } from './domain.ts';
 import { extractJsonFromModelText, generateWithModelPolicy } from './gemini.ts';
 import { safeFetch } from './ssrf.ts';
+import { logTechEvent } from './techLogger.ts';
 
 const INDIAN_METRO_CLUSTERS = [
   'Bengaluru, Mumbai, Pune',
@@ -265,7 +273,10 @@ export function filterCandidateForScope(
   if (!allowMediaDomains && isNewsMediaOrEditorialDomain(candidate.domain)) {
     return false;
   }
-  if (looksLikeArticleOrGenericTitle(candidate.companyName)) {
+  if (
+    looksLikeUrlOrLinkLabel(candidate.companyName) ||
+    looksLikeArticleOrGenericTitle(candidate.companyName)
+  ) {
     return false;
   }
   const candidateUrls = extractCandidateInspectableUrls(candidate);
@@ -314,6 +325,7 @@ function makeCandidate(input: {
   personOnly?: boolean;
   allowMediaDomains?: boolean;
   allowedPersonCategories?: string[];
+  requireExplicitEntityName?: boolean;
   city?: string;
   country?: string;
   sourceId: string;
@@ -322,6 +334,8 @@ function makeCandidate(input: {
   sourceUrl: string;
   rawCardPayload?: unknown;
   scopeId?: string;
+  competitorTags?: string[];
+  competitorEvidence?: string;
 }): DiscoveredCandidate | null {
   const domain = normalizeDomain(input.rawUrl);
   if (!domain || isDirectoryOrSocialDomain(domain)) return null;
@@ -336,7 +350,7 @@ function makeCandidate(input: {
     return null;
   }
 
-  // Reject article, news, blog, guide, glossary, FAQ, and editorial URLs BEFORE stripping paths
+  // Reject article, news, blog, guide, glossary, FAQ, asset/document, and editorial URLs BEFORE stripping paths
   if (
     looksLikeArticleOrEditorialUrl(input.rawUrl, {
       personOnly: input.personOnly,
@@ -346,11 +360,18 @@ function makeCandidate(input: {
     return null;
   }
 
-  let displayName = (input.companyName || '').trim();
+  let displayName = sanitizeExtractedEntityName(input.companyName || '');
   let personKey = '';
 
-  // Reject article headlines, listicles ("Top 10..."), how-to guides, and generic nav link text
-  if (displayName && looksLikeArticleOrGenericTitle(displayName)) {
+  // Reject raw URLs used as names, generic CTA/nav links, article headlines, and listicles
+  if (
+    displayName &&
+    (looksLikeUrlOrLinkLabel(displayName) || looksLikeArticleOrGenericTitle(displayName))
+  ) {
+    return null;
+  }
+
+  if (input.requireExplicitEntityName && !displayName) {
     return null;
   }
 
@@ -374,7 +395,13 @@ function makeCandidate(input: {
     }
   } else {
     displayName = displayName || extractCompanyNameFromDomain(domain);
+    if (!displayName || looksLikeUrlOrLinkLabel(displayName)) {
+      return null;
+    }
   }
+
+  const normalizedTags = mergeCompetitorTags(input.competitorTags);
+  const evidence = (input.competitorEvidence || '').trim().slice(0, 420);
 
   return {
     leadId: generateLeadId(domain, input.scopeId, personKey || undefined),
@@ -387,17 +414,9 @@ function makeCandidate(input: {
     sourceCategory: input.sourceCategory,
     sourceUrl: input.sourceUrl.slice(0, 900),
     rawCardPayload: JSON.stringify(input.rawCardPayload ?? { domain }).slice(0, 3500),
+    ...(normalizedTags.length > 0 ? { competitorTags: normalizedTags } : {}),
+    ...(evidence ? { competitorEvidence: evidence } : {}),
   };
-}
-
-function isCleanRootHomepageUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
-    const pathname = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
-    return pathname === '/' && !parsed.search;
-  } catch {
-    return false;
-  }
 }
 
 export function buildExcludedDomainSet(domains?: string[]): Set<string> {
@@ -940,6 +959,7 @@ Strict Rules:
     const candidate = makeCandidate({
       rawUrl: item.website || '',
       companyName: item.companyName || '',
+      requireExplicitEntityName: true,
       allowMediaDomains,
       city: item.city || '',
       country: item.country || defaultCountry,
@@ -960,41 +980,14 @@ Strict Rules:
     }
   }
 
-  // Only fall back to grounding URLs if structured JSON returned zero valid companies,
-  // and strictly require clean root corporate homepages (never article/news citation URLs).
-  if (candidates.length === 0) {
-    for (const groundingUrl of result.groundingUrls || []) {
-      if (candidates.length >= requestCount) break;
-      if (!isCleanRootHomepageUrl(groundingUrl)) continue;
-      const candidate = makeCandidate({
-        rawUrl: groundingUrl,
-        allowMediaDomains,
-        city: params.cityFocus.split(',')[0]?.trim() || defaultCountry,
-        country: defaultCountry,
-        sourceId: params.sourceId,
-        sourceName: params.sourceName,
-        sourceCategory: params.sourceCategory,
-        sourceUrl: groundingUrl,
-        rawCardPayload: { groundingUrl, cityFocus: params.cityFocus },
-        scopeId: params.scopeContext?.scopeId,
-      });
-      if (
-        candidate &&
-        !seen.has(candidate.domain) &&
-        !params.excludedSet.has(candidate.domain)
-      ) {
-        seen.add(candidate.domain);
-        candidates.push(candidate);
-      }
-    }
-  }
-
   return { candidates, modelMeta: result.modelMeta };
 }
 
 /**
- * Grounded web fallback for custom directory/association URLs that return 403/Cloudflare
- * or client-side JS HTML without static outbound links.
+ * Extracts strictly named Companies or People from a mandatory scope source URL,
+ * using the directly fetched page content (when available) plus Google Search grounding
+ * to resolve official websites and handle 403/JS-rendered directories.
+ * Never returns raw URL links, navigation anchors, or off-scope entities.
  */
 async function discoverCustomSourceGrounded(params: {
   source: CustomSourceRecord;
@@ -1003,9 +996,12 @@ async function discoverCustomSourceGrounded(params: {
   cityFocus: string;
   excludedSample: string[];
   excludedSet: Set<string>;
+  fetchedPageText?: string;
+  useSearchGrounding?: boolean;
   aiMode: AiEvaluationMode;
   modelPolicy?: Partial<ModelPolicyConfig>;
   fallbackApiKey?: string;
+  timeoutMs?: number;
 }): Promise<{
   candidates: DiscoveredCandidate[];
   modelMeta: DiscoverySourceStat['modelMeta'];
@@ -1019,10 +1015,19 @@ async function discoverCustomSourceGrounded(params: {
       ? `\nDO NOT include any of these already-harvested entries:\n${params.excludedSample.slice(0, 80).join(', ')}`
       : '';
 
-  const prompt = targeting.isPersonOnly
-    ? `Find ${requestCount} real, distinct, identifiable INDIVIDUAL PEOPLE who appear in or closely match "${params.source.name}" (${params.source.endpointUrl}) AND belong strictly to these target person categories: ${targeting.personCategories.join(', ')}.
+  const cleanedPageSnippet = (params.fetchedPageText || '').trim().slice(0, 9500);
+  const fetchedPageBlock = cleanedPageSnippet
+    ? `\n--- LIVE FETCHED CONTENT FROM MANDATORY SOURCE URL (${params.source.endpointUrl}) ---\n${cleanedPageSnippet}\n--- END FETCHED SOURCE CONTENT ---\nPrioritize extracting EVERY real ${
+        targeting.isPersonOnly ? 'named individual person' : 'operating company / organization'
+      } listed in the fetched source content above (resolving each entity's official website via Google Search if the page only displays names). If the fetched page contains fewer than ${requestCount} matching entities, supplement with closely related real ${
+        targeting.isPersonOnly ? 'individuals' : 'companies'
+      } from "${params.source.name}" (${params.source.endpointUrl}).`
+    : '';
 
-${audienceBrief || `Target Source: ${params.source.name} (${params.source.endpointUrl})`}
+  const prompt = targeting.isPersonOnly
+    ? `Harvest up to ${requestCount} real, distinct, identifiable INDIVIDUAL PEOPLE from the mandatory scope source "${params.source.name}" (${params.source.endpointUrl}) who strictly belong to these target person categories: ${targeting.personCategories.join(', ')}.
+
+${audienceBrief || `Target Source: ${params.source.name} (${params.source.endpointUrl})`}${fetchedPageBlock}
 
 Geographic / segment focus: ${params.cityFocus}.${exclusionBlock}
 
@@ -1030,35 +1035,36 @@ Return ONLY a valid JSON array of objects with exact keys:
 [{"personName": "Full Name of Person", "personCategory": "Exact Role or Category", "website": "https://...", "city": "string", "country": "${defaultCountry}"}]
 
 Strict Rules:
-- EVERY entry MUST be a real named INDIVIDUAL PERSON (e.g., "Dr. Ananya Rao", "Rohan Mehta") — NEVER return a university, hospital, company, clinic, agency, foundation, or institution name as personName!
-- ONLY include people whose role/profession strictly matches one of these allowed categories: ${targeting.personCategories.join(', ')}. Exclude all other roles or organizations.
-- website MUST be the person's personal website, portfolio, or official public bio/faculty/doctor/team page URL (NEVER linkedin.com, wikipedia.org, facebook.com, google.com, or login-walled directories).
-- Return at least ${Math.min(requestCount, 20)} unique named individuals.`
-    : `Find ${requestCount} real, distinct, active B2B companies/organizations that are listed in or closely match the directory "${params.source.name}" (${params.source.endpointUrl}) AND match this target scope:
+- EVERY entry MUST be a real named INDIVIDUAL PERSON (e.g., "Dr. Ananya Rao", "Rohan Mehta") — NEVER return a university, hospital, company, clinic, agency, foundation, institution name, raw URL, domain string, or navigation/link text as personName!
+- ONLY include people whose role/profession strictly matches one of these allowed categories: ${targeting.personCategories.join(', ')}. Exclude all other roles, organizations, and raw web links.
+- website MUST be the person's personal website, portfolio, or official public bio/faculty/doctor/team page URL (NEVER linkedin.com, wikipedia.org, facebook.com, google.com, news articles, PDFs, or login-walled directories).
+- Return at least ${Math.min(requestCount, 18)} unique named individuals whenever available.`
+    : `Harvest up to ${requestCount} real, distinct, active COMPANIES / ORGANIZATIONS from the mandatory scope source "${params.source.name}" (${params.source.endpointUrl}) that match this target scope:
 
-${audienceBrief || `Target Source: ${params.source.name} (${params.source.endpointUrl})`}
+${audienceBrief || `Target Source: ${params.source.name} (${params.source.endpointUrl})`}${fetchedPageBlock}
 
 Geographic / segment focus: ${params.cityFocus}.${exclusionBlock}
 
 Return ONLY a valid JSON array of objects with exact keys:
-[{"companyName": "string", "website": "https://...", "city": "string", "country": "${defaultCountry}"}]
+[{"companyName": "Exact Operating Company Name", "website": "https://...", "city": "string", "country": "${defaultCountry}"}]
 
 Strict Rules:
-- Every website MUST be the company's own official corporate root domain (e.g., https://company.com — NEVER blog posts, news articles, /blog/, /news/, /article/, Economic Times, Livemint, Moneycontrol, Inc42, YourStory, Forbes, ClearTax guides, RBI/NPCI/PIB portals, Wikipedia, LinkedIn, Clutch, G2, GoodFirms, ZaubaCorp, or the source URL's own domain).
-- Only include real, active commercial organizations (NEVER news publications, editorial blogs, listicles, or how-to articles) with live websites and business contact/leadership pages so outreach emails can be verified.
-- Return at least ${Math.min(requestCount, 25)} unique official company domains.`;
+- ONLY harvest real operating COMPANY / ORGANIZATION NAMES (e.g., "Setu", "BillDesk", "Razorpay") — NEVER return raw URLs (e.g., "https://...", "www.foo.com"), domain-only labels, generic anchor text ("Visit Website", "Official Site", "Read More"), individual people, articles, or navigation links as companyName!
+- Every website MUST be the company's own official corporate root domain (e.g., https://company.com — NEVER blog posts, news articles, PDFs, /blog/, /news/, /article/, Economic Times, Livemint, Moneycontrol, Inc42, YourStory, Forbes, ClearTax guides, RBI/NPCI/PIB portals, Wikipedia, LinkedIn, Clutch, G2, GoodFirms, ZaubaCorp, or the source URL's own domain).
+- Only include real, active commercial organizations with live corporate websites.
+- Return at least ${Math.min(requestCount, 20)} unique official companies whenever available.`;
 
   const result = await generateWithModelPolicy({
     prompt,
     systemInstruction: targeting.isPersonOnly
-      ? 'You are a factual people and specialist researcher using Google Search. Return strictly a valid JSON array of real named individuals matching the requested person categories with their public personal/bio website URLs. Never return bare institution or company names, and never return news articles or blog posts.'
-      : 'You are a factual B2B market research and company discovery analyst using Google Search. Return strictly a valid JSON array of real operating companies with verified official corporate root domains. Never return news portals, editorial blogs, articles, or regulatory circulars.',
+      ? 'You are a factual people and specialist researcher. Return strictly a valid JSON array of real named individual people matching the requested person categories with their public personal/bio website URLs. Never return bare institution or company names, never return raw URL links or anchor text as names, and never return news articles or blog posts.'
+      : 'You are a factual B2B market research and company discovery analyst. Return strictly a valid JSON array of real operating companies with verified official corporate root domains. Never return raw URL links, anchor text, news portals, editorial blogs, articles, or regulatory circulars.',
     expectJson: true,
-    useSearchGrounding: true,
+    useSearchGrounding: params.useSearchGrounding ?? true,
     aiMode: params.aiMode,
     modelPolicy: params.modelPolicy,
     fallbackApiKey: params.fallbackApiKey,
-    timeoutMs: 30_000,
+    timeoutMs: params.timeoutMs ?? 20_000,
   });
 
   let items: Array<{
@@ -1095,20 +1101,30 @@ Strict Rules:
   for (const item of items) {
     const candidate = makeCandidate({
       rawUrl: item.website || '',
-      companyName: targeting.isPersonOnly ? item.personName || item.companyName || '' : item.companyName || '',
+      companyName: targeting.isPersonOnly
+        ? item.personName || item.companyName || ''
+        : item.companyName || '',
       personCategory: item.personCategory || item.role || '',
       personOnly: targeting.isPersonOnly,
+      requireExplicitEntityName: true,
       allowMediaDomains,
       allowedPersonCategories: targeting.personCategories,
       city: item.city || '',
       country: item.country || defaultCountry,
       sourceId: params.source.sourceId,
       sourceName: params.source.name,
-      sourceCategory: 'CUSTOM_GROUNDED_WEB',
+      sourceCategory: cleanedPageSnippet ? 'CUSTOM_SOURCE_AI_EXTRACTED' : 'CUSTOM_GROUNDED_WEB',
       sourceUrl: item.website || params.source.endpointUrl || '',
       rawCardPayload: {
         ...item,
-        discoveryMode: targeting.isPersonOnly ? 'grounded_custom_source_person' : 'grounded_custom_source',
+        discoveryMode: targeting.isPersonOnly
+          ? cleanedPageSnippet
+            ? 'fetched_page_person_extraction'
+            : 'grounded_custom_source_person'
+          : cleanedPageSnippet
+            ? 'fetched_page_company_extraction'
+            : 'grounded_custom_source',
+        mandatorySourceUrl: params.source.endpointUrl || '',
         cityFocus: params.cityFocus,
       },
       scopeId: params.scopeContext?.scopeId,
@@ -1123,34 +1139,6 @@ Strict Rules:
     ) {
       seen.add(dedupeKey);
       candidates.push(candidate);
-    }
-  }
-
-  if (!targeting.isPersonOnly && candidates.length === 0) {
-    for (const groundingUrl of result.groundingUrls || []) {
-      if (candidates.length >= requestCount) break;
-      if (!isCleanRootHomepageUrl(groundingUrl)) continue;
-      const candidate = makeCandidate({
-        rawUrl: groundingUrl,
-        allowMediaDomains,
-        city: params.cityFocus.split(',')[0]?.trim() || defaultCountry,
-        country: defaultCountry,
-        sourceId: params.source.sourceId,
-        sourceName: params.source.name,
-        sourceCategory: 'CUSTOM_GROUNDED_WEB',
-        sourceUrl: groundingUrl,
-        rawCardPayload: { groundingUrl, discoveryMode: 'grounded_custom_source' },
-        scopeId: params.scopeContext?.scopeId,
-      });
-      if (
-        candidate &&
-        candidate.domain !== sourceHostDomain &&
-        !seen.has(candidate.domain) &&
-        !params.excludedSet.has(candidate.domain)
-      ) {
-        seen.add(candidate.domain);
-        candidates.push(candidate);
-      }
     }
   }
 
@@ -1273,6 +1261,7 @@ Strict Rules:
       companyName: targeting.isPersonOnly ? item.personName || item.companyName || '' : item.companyName || '',
       personCategory: item.personCategory || item.role || '',
       personOnly: targeting.isPersonOnly,
+      requireExplicitEntityName: true,
       allowMediaDomains,
       allowedPersonCategories: targeting.personCategories,
       city: item.city || '',
@@ -1299,34 +1288,6 @@ Strict Rules:
     ) {
       seen.add(dedupeKey);
       candidates.push(candidate);
-    }
-  }
-
-  // Never turn Google Search citation articles into leads; only fall back to clean root homepages if JSON returned 0 items.
-  if (!targeting.isPersonOnly && candidates.length === 0) {
-    for (const groundingUrl of result.groundingUrls || []) {
-      if (candidates.length >= requestCount) break;
-      if (!isCleanRootHomepageUrl(groundingUrl)) continue;
-      const candidate = makeCandidate({
-        rawUrl: groundingUrl,
-        allowMediaDomains,
-        city: regionFocus.split(',')[0]?.trim() || defaultCountry,
-        country: defaultCountry,
-        sourceId: 'scope_grounded_discovery',
-        sourceName: `AI Target Audience Discovery (${params.scopeContext.scopeName || 'Custom Scope'})`,
-        sourceCategory: 'SCOPE_GROUNDED_WEB',
-        sourceUrl: groundingUrl,
-        rawCardPayload: { groundingUrl, regionFocus, round: params.roundIndex + 1 },
-        scopeId: params.scopeContext.scopeId,
-      });
-      if (
-        candidate &&
-        !seen.has(candidate.domain) &&
-        !params.excludedSet.has(candidate.domain)
-      ) {
-        seen.add(candidate.domain);
-        candidates.push(candidate);
-      }
     }
   }
 
@@ -1482,14 +1443,16 @@ Strict Rules:
     const candidate = makeCandidate({
       rawUrl: item.website || '',
       companyName: item.companyName || '',
+      requireExplicitEntityName: true,
       allowMediaDomains,
       city: item.city || '',
-      country: item.country || 'India',
+      country: item.country || defaultCountry,
       sourceId: def.id,
       sourceName: def.name,
       sourceCategory,
       sourceUrl: def.endpointUrl,
       rawCardPayload: { ...item, cityFocus: matchedEntry.cityFocus },
+      scopeId: params.scopeContext?.scopeId,
     });
 
     if (
@@ -1570,11 +1533,19 @@ export function detectAndExtractFromResponseBody(params: {
   > & { sourceId: string; name: string };
   limit: number;
   seen: Set<string>;
-}): { detectedPattern: CustomSourceRecord['accessPattern']; candidates: DiscoveredCandidate[] } {
-  const { body, contentType, url, source, limit, seen } = params;
+  scopeContext?: DiscoveryScopeContext;
+}): {
+  detectedPattern: CustomSourceRecord['accessPattern'];
+  candidates: DiscoveredCandidate[];
+  cleanMainText: string;
+} {
+  const { body, contentType, url, source, limit, seen, scopeContext } = params;
   const trimmed = (body || '').trim();
   const ct = (contentType || '').toLowerCase();
   const candidates: DiscoveredCandidate[] = [];
+  const targeting = detectScopeTargetingMode(scopeContext);
+  const allowMediaDomains = scopeExplicitlyTargetsMediaPublishers(scopeContext);
+  const scopeId = scopeContext?.scopeId;
 
   // 1. Auto-detect JSON
   const looksLikeJson =
@@ -1593,62 +1564,96 @@ export function detectAndExtractFromResponseBody(params: {
 
       for (const item of items) {
         if (candidates.length >= limit) break;
-        const website =
-          typeof item === 'string'
-            ? item
-            : pickFirstStringField(item, [
-                source.jsonWebsiteField || '',
-                'website',
-                'websiteUrl',
-                'website_url',
-                'url',
-                'domain',
-                'homepage',
-                'companyUrl',
-                'company_url',
-                'partnerWebsite',
-                'link',
-              ]);
-        const name =
-          typeof item === 'string'
-            ? ''
-            : pickFirstStringField(item, [
-                source.jsonNameField || '',
-                'name',
-                'companyName',
-                'company_name',
-                'partnerName',
-                'organization',
-                'title',
-              ]);
-        const city =
-          typeof item === 'string'
-            ? ''
-            : pickFirstStringField(item, [
-                source.jsonCityField || '',
-                'city',
-                'locality',
-                'location',
-                'headquarters',
-                'hq',
-              ]);
+        const isPlainString = typeof item === 'string';
+        if (isPlainString && targeting.isPersonOnly) continue;
+
+        const website = isPlainString
+          ? item
+          : pickFirstStringField(item, [
+              source.jsonWebsiteField || '',
+              'website',
+              'websiteUrl',
+              'website_url',
+              'url',
+              'domain',
+              'homepage',
+              'companyUrl',
+              'company_url',
+              'partnerWebsite',
+              'profileUrl',
+              'link',
+            ]);
+        const name = isPlainString
+          ? ''
+          : pickFirstStringField(
+              item,
+              targeting.isPersonOnly
+                ? [
+                    source.jsonNameField || '',
+                    'personName',
+                    'fullName',
+                    'full_name',
+                    'name',
+                    'doctorName',
+                    'authorName',
+                  ]
+                : [
+                    source.jsonNameField || '',
+                    'name',
+                    'companyName',
+                    'company_name',
+                    'partnerName',
+                    'organization',
+                    'title',
+                  ],
+            );
+        const personCategory = isPlainString
+          ? ''
+          : pickFirstStringField(item, [
+              'personCategory',
+              'role',
+              'jobTitle',
+              'designation',
+              'specialty',
+              'category',
+              'title',
+            ]);
+        const city = isPlainString
+          ? ''
+          : pickFirstStringField(item, [
+              source.jsonCityField || '',
+              'city',
+              'locality',
+              'location',
+              'headquarters',
+              'hq',
+            ]);
 
         const candidate = makeCandidate({
           rawUrl: website,
           companyName: name,
+          personCategory,
+          personOnly: targeting.isPersonOnly,
+          allowedPersonCategories: targeting.personCategories,
+          allowMediaDomains,
+          requireExplicitEntityName: !isPlainString,
           city,
           sourceId: source.sourceId,
           sourceName: source.name,
           sourceCategory: 'CUSTOM_JSON_API',
           sourceUrl: url,
           rawCardPayload: item,
+          scopeId,
         });
-        if (candidate && !seen.has(candidate.domain)) {
-          seen.add(candidate.domain);
+        if (!candidate) continue;
+        if (scopeContext && !filterCandidateForScope(candidate, scopeContext)) continue;
+        const key = buildCandidateDedupeKey(candidate, targeting.isPersonOnly);
+        if (!seen.has(key)) {
+          seen.add(key);
           candidates.push(candidate);
         }
       }
-      return { detectedPattern: 'JSON_API', candidates };
+      return { detectedPattern: 'JSON_API', candidates, cleanMainText: trimmed.slice(0, 14_000) };
     } catch {
       // Not valid JSON; continue to XML/HTML checks
     }
@@ -1661,36 +1666,41 @@ export function detectAndExtractFromResponseBody(params: {
     /<(?:urlset|sitemapindex|rss|feed)\b/i.test(trimmed.slice(0, 600));
 
   if (looksLikeXml) {
-    const matches = trimmed.match(/<(?:loc|link)>([^<]+)<\/(?:loc|link)>/gi) || [];
-    for (const tag of matches) {
-      if (candidates.length >= limit) break;
-      const locUrl = tag.replace(/<\/?(?:loc|link)>/gi, '').trim();
-      const candidate = makeCandidate({
-        rawUrl: locUrl,
-        sourceId: source.sourceId,
-        sourceName: source.name,
-        sourceCategory: 'CUSTOM_XML_SITEMAP',
-        sourceUrl: url,
-        rawCardPayload: { url: locUrl },
-      });
-      if (candidate && !seen.has(candidate.domain)) {
-        seen.add(candidate.domain);
-        candidates.push(candidate);
+    // Sitemaps contain bare URLs without person names; skip fabricating leads on person-only scopes
+    if (!targeting.isPersonOnly) {
+      const matches = trimmed.match(/<(?:loc|link)>([^<]+)<\/(?:loc|link)>/gi) || [];
+      for (const tag of matches) {
+        if (candidates.length >= limit) break;
+        const locUrl = tag.replace(/<\/?(?:loc|link)>/gi, '').trim();
+        const candidate = makeCandidate({
+          rawUrl: locUrl,
+          allowMediaDomains,
+          sourceId: source.sourceId,
+          sourceName: source.name,
+          sourceCategory: 'CUSTOM_XML_SITEMAP',
+          sourceUrl: url,
+          rawCardPayload: { url: locUrl },
+          scopeId,
+        });
+        if (candidate && !seen.has(candidate.domain)) {
+          seen.add(candidate.domain);
+          candidates.push(candidate);
+        }
       }
     }
-    return { detectedPattern: 'XML_SITEMAP', candidates };
+    return { detectedPattern: 'XML_SITEMAP', candidates, cleanMainText: '' };
   }
 
-  // 3. Auto-detect HTML Webpage / Directory (including embedded JSON-LD & outbound links)
+  // 3. Auto-detect HTML Webpage / Directory (including embedded JSON-LD & clean content-area entity links)
   const $ = cheerio.load(trimmed);
   const baseHost = normalizeDomain(url);
 
-  // 3a. Embedded JSON-LD company items (works for modern directories; skip Article/BlogPosting/NewsArticle nodes)
-  const ARTICLE_LD_TYPES = new Set([
+  // 3a. Embedded JSON-LD entity items (strictly scoped to Organization vs Person; never articles/links)
+  const NON_ENTITY_LD_TYPES = new Set([
     'article',
     'newsarticle',
     'blogposting',
-    'reportageNewsArticle'.toLowerCase(),
+    'reportagenewsarticle',
     'opinionnewsarticle',
     'analysisnewsarticle',
     'techarticle',
@@ -1698,7 +1708,25 @@ export function detectAndExtractFromResponseBody(params: {
     'breadcrumblist',
     'faqpage',
     'qapage',
+    'website',
+    'webpage',
+    'searchaction',
+    'imageobject',
+    'videoobject',
   ]);
+  const ORG_LD_TYPES = new Set([
+    'organization',
+    'corporation',
+    'localbusiness',
+    'professionalservice',
+    'financialservice',
+    'medicalorganization',
+    'educationalorganization',
+    'ngo',
+    'governmentorganization',
+    'brand',
+  ]);
+
   $('script[type="application/ld+json"]').each((_, el) => {
     if (candidates.length >= limit) return;
     const raw = $(el).text().trim();
@@ -1708,26 +1736,51 @@ export function detectAndExtractFromResponseBody(params: {
       const items = findBestJsonRecordArray(Array.isArray(ld) ? ld : [ld]);
       for (const item of items) {
         if (candidates.length >= limit) break;
+        let ldType = '';
         if (item && typeof item === 'object') {
-          const ldType = String((item as Record<string, unknown>)['@type'] || '').toLowerCase();
-          if (ARTICLE_LD_TYPES.has(ldType)) continue;
+          const rawType = (item as Record<string, unknown>)['@type'];
+          ldType = Array.isArray(rawType)
+            ? String(rawType[0] || '').toLowerCase()
+            : String(rawType || '').toLowerCase();
+          if (NON_ENTITY_LD_TYPES.has(ldType)) continue;
+          if (targeting.isPersonOnly && ORG_LD_TYPES.has(ldType)) continue;
+          if (!targeting.isPersonOnly && ldType === 'person') continue;
         }
         const website = pickFirstStringField(item, ['url', 'website', 'websiteUrl', 'sameAs']);
-        const name = pickFirstStringField(item, ['name', 'legalName', 'title']);
-        if (!website) continue;
+        const name = pickFirstStringField(item, ['name', 'legalName', 'fullName']);
+        const personCategory = pickFirstStringField(item, [
+          'jobTitle',
+          'roleName',
+          'role',
+          'hasOccupation',
+          'category',
+        ]);
+        if (!website || !name) continue;
         const dom = normalizeDomain(website);
-        if (!dom || dom === baseHost) continue;
+        if (!dom || (!targeting.isPersonOnly && dom === baseHost)) continue;
         const candidate = makeCandidate({
           rawUrl: website,
           companyName: name,
+          personCategory,
+          personOnly: targeting.isPersonOnly,
+          allowedPersonCategories: targeting.personCategories,
+          allowMediaDomains,
+          requireExplicitEntityName: true,
           sourceId: source.sourceId,
           sourceName: source.name,
           sourceCategory: 'CUSTOM_SSR_HTML',
           sourceUrl: url,
-          rawCardPayload: item,
+          rawCardPayload: {
+            ...(item && typeof item === 'object' ? (item as Record<string, unknown>) : {}),
+            extractionMethod: 'json_ld',
+          },
+          scopeId,
         });
-        if (candidate && !seen.has(candidate.domain)) {
-          seen.add(candidate.domain);
+        if (!candidate) continue;
+        if (scopeContext && !filterCandidateForScope(candidate, scopeContext)) continue;
+        const key = buildCandidateDedupeKey(candidate, targeting.isPersonOnly);
+        if (!seen.has(key)) {
+          seen.add(key);
           candidates.push(candidate);
         }
       }
@@ -1736,7 +1789,18 @@ export function detectAndExtractFromResponseBody(params: {
     }
   });
 
-  // 3b. Outbound HTML links
+  // 3b. Strip header, nav, footer, sidebar, scripts, styles, forms, and cookie banners
+  //     BEFORE extracting visible page text or content links so boilerplate URL links are NEVER harvested.
+  $(
+    'header, nav, footer, aside, script, style, noscript, svg, iframe, form, [role="navigation"], [role="banner"], [role="contentinfo"], .navbar, .nav, .footer, .site-footer, .site-header, .sidebar, .cookie-banner, .cookie-consent',
+  ).remove();
+
+  const mainTextRaw = ($('main, [role="main"]').first().text() || $('body').text() || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cleanMainText = mainTextRaw.slice(0, 16_000);
+
+  // 3c. Outbound HTML links inside main content — strictly require a real Company or Person name
   const rawSelector = (source.cssLinkSelector || 'a[href^="http"]').trim().slice(0, 120);
   const nestingChars = (rawSelector.match(/[()[\]>+~]/g) || []).length;
   const selector =
@@ -1754,7 +1818,6 @@ export function detectAndExtractFromResponseBody(params: {
   matched.each((_, el) => {
     if (candidates.length >= limit) return;
     const href = ($(el).attr('href') || '').trim();
-    const text = $(el).text().replace(/\s+/g, ' ').trim();
     if (!href) return;
     let absUrl = href;
     try {
@@ -1763,23 +1826,76 @@ export function detectAndExtractFromResponseBody(params: {
       return;
     }
     const dom = normalizeDomain(absUrl);
-    if (!dom || dom === baseHost) return;
+    if (!dom || (!targeting.isPersonOnly && dom === baseHost)) return;
+
+    let entityName = sanitizeExtractedEntityName($(el).text());
+
+    // If anchor text is blank, a raw URL ("https://...", "www.foo.com"), or generic CTA ("Visit Website"),
+    // recover the real Company/Person name ONLY from a tightly scoped enclosing listing card heading.
+    if (
+      !entityName ||
+      looksLikeUrlOrLinkLabel(entityName) ||
+      looksLikeArticleOrGenericTitle(entityName)
+    ) {
+      let recovered = '';
+      const card = $(el)
+        .closest(
+          'li, tr, article, [class*="card"], [class*="item"], [class*="member"], [class*="company"], [class*="partner"], [class*="listing"], [class*="profile"]',
+        )
+        .first();
+      if (card.length > 0) {
+        const cardDomains = new Set<string>();
+        card.find('a[href^="http"]').each((__, linkEl) => {
+          const d = normalizeDomain($(linkEl).attr('href') || '');
+          if (d && d !== baseHost && !isDirectoryOrSocialDomain(d)) {
+            cardDomains.add(d);
+          }
+        });
+        // Only borrow a card heading when the card represents a single entity (<= 2 external domains)
+        if (cardDomains.size <= 2) {
+          const headingEl = card
+            .find('h1, h2, h3, h4, h5, strong, .name, .title, .company-name, .member-name, td:first-child')
+            .first();
+          const headingText = sanitizeExtractedEntityName(headingEl.text());
+          if (
+            headingText &&
+            !looksLikeUrlOrLinkLabel(headingText) &&
+            !looksLikeArticleOrGenericTitle(headingText)
+          ) {
+            recovered = headingText;
+          }
+        }
+      }
+      entityName = recovered;
+    }
+
+    // Never harvest a raw URL link without a genuine company or person name
+    if (!entityName) return;
+
     const candidate = makeCandidate({
       rawUrl: absUrl,
-      companyName: text.slice(0, 120),
+      companyName: entityName.slice(0, 120),
+      personOnly: targeting.isPersonOnly,
+      allowedPersonCategories: targeting.personCategories,
+      allowMediaDomains,
+      requireExplicitEntityName: true,
       sourceId: source.sourceId,
       sourceName: source.name,
       sourceCategory: 'CUSTOM_SSR_HTML',
       sourceUrl: url,
-      rawCardPayload: { href: absUrl, text: text.slice(0, 120) },
+      rawCardPayload: { href: absUrl, text: entityName.slice(0, 120), extractionMethod: 'html_anchor' },
+      scopeId,
     });
-    if (candidate && !seen.has(candidate.domain)) {
-      seen.add(candidate.domain);
+    if (!candidate) return;
+    if (scopeContext && !filterCandidateForScope(candidate, scopeContext)) return;
+    const key = buildCandidateDedupeKey(candidate, targeting.isPersonOnly);
+    if (!seen.has(key)) {
+      seen.add(key);
       candidates.push(candidate);
     }
   });
 
-  return { detectedPattern: 'SSR_HTML', candidates };
+  return { detectedPattern: 'SSR_HTML', candidates, cleanMainText };
 }
 
 export async function runCustomSourceWithMeta(
@@ -1799,10 +1915,13 @@ export async function runCustomSourceWithMeta(
     >
   > & { sourceId: string; name: string },
   limit = 25,
+  scopeContext?: DiscoveryScopeContext,
+  fetchTimeoutMs = 9500,
 ): Promise<{
   candidates: DiscoveredCandidate[];
   detectedPattern: CustomSourceRecord['accessPattern'];
   detectedFormatLabel: string;
+  cleanMainText: string;
 }> {
   const boundedLimit = Math.min(Math.max(limit, 1), 500);
   const endpointUrl = (source.endpointUrl || '').trim();
@@ -1818,6 +1937,7 @@ export async function runCustomSourceWithMeta(
       candidates,
       detectedPattern: 'MANUAL_LIST',
       detectedFormatLabel: detectSourceFormatLabel('MANUAL_LIST'),
+      cleanMainText: '',
     };
   }
 
@@ -1835,6 +1955,7 @@ export async function runCustomSourceWithMeta(
       candidates,
       detectedPattern: 'MANUAL_LIST',
       detectedFormatLabel: detectSourceFormatLabel('MANUAL_LIST'),
+      cleanMainText: '',
     };
   }
 
@@ -1850,6 +1971,7 @@ export async function runCustomSourceWithMeta(
   const candidates: DiscoveredCandidate[] = [];
   const seen = new Set<string>();
   let detectedPattern: CustomSourceRecord['accessPattern'] = source.accessPattern || 'SSR_HTML';
+  let cleanMainText = '';
 
   for (let page = 1; page <= maxPages && candidates.length < boundedLimit; page++) {
     const offset = (page - 1) * 25;
@@ -1864,7 +1986,7 @@ export async function runCustomSourceWithMeta(
           Accept: 'application/json, application/xml, text/xml, text/html;q=0.9, */*;q=0.8',
         },
       },
-      9500,
+      fetchTimeoutMs,
     );
     if (!res.ok) {
       throw new Error(`Could not open ${source.name} (website returned HTTP ${res.status}).`);
@@ -1887,10 +2009,14 @@ export async function runCustomSourceWithMeta(
       },
       limit: boundedLimit - candidates.length,
       seen,
+      scopeContext,
     });
 
     if (page === 1) {
       detectedPattern = extracted.detectedPattern;
+    }
+    if (!cleanMainText && extracted.cleanMainText) {
+      cleanMainText = extracted.cleanMainText;
     }
     if (extracted.candidates.length === 0) break;
     candidates.push(...extracted.candidates);
@@ -1900,6 +2026,7 @@ export async function runCustomSourceWithMeta(
     candidates,
     detectedPattern,
     detectedFormatLabel: detectSourceFormatLabel(detectedPattern),
+    cleanMainText,
   };
 }
 
@@ -1918,9 +2045,253 @@ export async function runCustomSource(
     | 'manualListText'
   >,
   limit = 25,
+  scopeContext?: DiscoveryScopeContext,
 ): Promise<DiscoveredCandidate[]> {
-  const { candidates } = await runCustomSourceWithMeta(source, limit);
+  const { candidates } = await runCustomSourceWithMeta(source, limit, scopeContext);
   return candidates;
+}
+
+/**
+ * Interleaves candidates across all mandatory scope source buckets via round-robin
+ * so every mandatory scope source URL retains representation when trimming to targetTotalLeads,
+ * then fills any remaining slots with secondary candidates (built-in / gap-fill).
+ */
+export function selectBalancedCandidates(params: {
+  mandatorySourceOrder: string[];
+  mandatoryBuckets: Map<string, DiscoveredCandidate[]>;
+  secondaryCandidates: DiscoveredCandidate[];
+  targetTotalLeads: number;
+  personOnly: boolean;
+}): DiscoveredCandidate[] {
+  const {
+    mandatorySourceOrder,
+    mandatoryBuckets,
+    secondaryCandidates,
+    targetTotalLeads,
+    personOnly,
+  } = params;
+
+  const selected: DiscoveredCandidate[] = [];
+  const used = new Set<string>();
+
+  const tryAdd = (cand: DiscoveredCandidate): boolean => {
+    const key = buildCandidateDedupeKey(cand, personOnly);
+    if (used.has(key)) return false;
+    used.add(key);
+    selected.push(cand);
+    return true;
+  };
+
+  // Tier 1: Round-robin across ALL mandatory scope source URLs
+  const cursors = new Map<string, number>();
+  for (const sid of mandatorySourceOrder) cursors.set(sid, 0);
+
+  let progressed = true;
+  while (selected.length < targetTotalLeads && progressed) {
+    progressed = false;
+    for (const sid of mandatorySourceOrder) {
+      if (selected.length >= targetTotalLeads) break;
+      const bucket = mandatoryBuckets.get(sid) || [];
+      let idx = cursors.get(sid) || 0;
+      while (idx < bucket.length) {
+        const cand = bucket[idx++];
+        if (tryAdd(cand)) {
+          progressed = true;
+          break;
+        }
+      }
+      cursors.set(sid, idx);
+    }
+  }
+
+  // Tier 2: Secondary candidates (built-in directories, gap-fill)
+  for (const cand of secondaryCandidates) {
+    if (selected.length >= targetTotalLeads) break;
+    tryAdd(cand);
+  }
+
+  return selected;
+}
+
+/**
+ * Scrapes competitor clientele websites (/customers, /clients, /case-studies, /partners, /)
+ * and combines with Gemini Search Grounding to harvest real client companies already working
+ * with listed competitors that match the active scope criteria.
+ */
+export async function discoverCompetitorClienteleCandidates(params: {
+  competitors: string[];
+  scopeContext?: DiscoveryScopeContext;
+  maxPerCompetitor?: number;
+  excludedSet?: Set<string>;
+  aiMode?: AiEvaluationMode;
+  modelPolicy?: Partial<ModelPolicyConfig>;
+  fallbackApiKey?: string;
+}): Promise<{
+  candidates: DiscoveredCandidate[];
+  sourceStats: DiscoverySourceStat[];
+}> {
+  const entries = (params.competitors || [])
+    .map((raw) => parseCompetitorEntry(raw))
+    .filter((e): e is ParsedCompetitor => Boolean(e && e.name))
+    .slice(0, 10);
+
+  if (entries.length === 0) {
+    return { candidates: [], sourceStats: [] };
+  }
+
+  const maxPerComp = Math.min(25, Math.max(4, Number(params.maxPerCompetitor) || 12));
+  const excludedSet = params.excludedSet || new Set<string>();
+  const allowMediaDomains = scopeExplicitlyTargetsMediaPublishers(params.scopeContext);
+  const { defaultCountry } = inferDefaultRegion(params.scopeContext);
+  const scopeBrief = [
+    params.scopeContext?.scopeName ? `Scope: ${params.scopeContext.scopeName}` : '',
+    params.scopeContext?.targetDomain ? `Target Domain: ${params.scopeContext.targetDomain}` : '',
+    params.scopeContext?.description ? `Description: ${params.scopeContext.description.slice(0, 350)}` : '',
+    params.scopeContext?.targetAudiences?.length
+      ? `Target Audiences: ${params.scopeContext.targetAudiences.join(', ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const candidates: DiscoveredCandidate[] = [];
+  const sourceStats: DiscoverySourceStat[] = [];
+
+  for (const comp of entries) {
+    const compDomain = comp.domain ? normalizeDomain(comp.domain) : '';
+    const pageSnippets: string[] = [];
+
+    if (compDomain) {
+      const subpaths = ['/customers', '/clients', '/case-studies', '/partners', '/'];
+      const fetched = await Promise.all(
+        subpaths.map(async (subpath) => {
+          const targetUrl = `https://${compDomain}${subpath}`;
+          try {
+            const res = await safeFetch(targetUrl, { headers: BROWSER_HEADERS }, 5500);
+            if (!res.ok) return '';
+            const html = await res.text();
+            const $ = cheerio.load(html);
+            $('script, style, noscript, svg').remove();
+            const title = $('title').text().trim();
+            const altLogos = $('img[alt]')
+              .map((_, el) => $(el).attr('alt') || '')
+              .get()
+              .filter((t) => t.trim().length >= 2 && t.trim().length <= 60)
+              .slice(0, 40)
+              .join(', ');
+            const text = $('main, body').text().replace(/\s+/g, ' ').trim().slice(0, 3200);
+            return `[URL: ${targetUrl}] Title: ${title}${altLogos ? ` | Logos: ${altLogos}` : ''} | Text: ${text}`;
+          } catch {
+            return '';
+          }
+        }),
+      );
+      for (const s of fetched) {
+        if (s) pageSnippets.push(s);
+      }
+    }
+
+    const sourceId = `competitor_${comp.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 36)}`;
+    let addedForComp = 0;
+    let errReason = '';
+    let compModelMeta: DiscoverySourceStat['modelMeta'];
+
+    try {
+      const prompt = `Find up to ${maxPerComp} REAL, distinct operating companies or clients that currently use or work with competitor "${comp.name}"${compDomain ? ` (${compDomain})` : ''} AND fit the target scope below.
+
+${scopeBrief ? `TARGET SCOPE BRIEF:\n${scopeBrief}\n` : ''}
+${pageSnippets.length > 0 ? `SCRAPED COMPETITOR CLIENTELE PAGES:\n${pageSnippets.join('\n\n').slice(0, 12000)}\n` : ''}
+Return ONLY a valid JSON object:
+{"companies": [{"companyName": "string", "website": "https://...", "city": "string", "country": "${defaultCountry}", "evidence": "short explanation of how they work with ${comp.name}"}]}
+
+Strict Rules:
+- Every website MUST be the client company's own official corporate domain (NEVER return ${compDomain || comp.name} itself, news/media portals, blog articles, LinkedIn/Clutch directories, or social URLs).
+- Only include companies with plausible evidence of using or partnering with ${comp.name} (from the scraped customer/case-study pages above or public customer stories).`;
+
+      const aiRes = await generateWithModelPolicy({
+        prompt,
+        systemInstruction:
+          'You are a competitive intelligence and B2B customer researcher. Extract verified customer/client companies of the named competitor matching the scope brief. Return strictly valid JSON.',
+        expectJson: true,
+        useSearchGrounding: true,
+        aiMode: params.aiMode || 'lite_hybrid',
+        modelPolicy: params.modelPolicy,
+        fallbackApiKey: params.fallbackApiKey,
+        timeoutMs: 20_000,
+      });
+      compModelMeta = aiRes.modelMeta;
+
+      const parsed = extractJsonFromModelText<{
+        companies?: Array<{
+          companyName?: string;
+          website?: string;
+          city?: string;
+          country?: string;
+          evidence?: string;
+        }>;
+      }>(aiRes.text);
+
+      const list = Array.isArray(parsed?.companies) ? parsed.companies : [];
+      for (const item of list.slice(0, maxPerComp)) {
+        const candDomain = normalizeDomain(item.website || '');
+        if (!candDomain) continue;
+        if (compDomain && (candDomain === compDomain || candDomain.endsWith(`.${compDomain}`))) {
+          continue;
+        }
+        if (excludedSet.has(candDomain)) continue;
+
+        const cand = makeCandidate({
+          rawUrl: item.website || candDomain,
+          companyName: item.companyName || '',
+          requireExplicitEntityName: true,
+          allowMediaDomains,
+          city: item.city || '',
+          country: item.country || defaultCountry,
+          sourceId,
+          sourceName: `Competitor Clientele (${comp.name})`,
+          sourceCategory: 'COMPETITOR_CLIENTELE',
+          sourceUrl: compDomain ? `https://${compDomain}` : `https://google.com/search?q=${encodeURIComponent(comp.name)}`,
+          rawCardPayload: {
+            ...item,
+            competitorName: comp.name,
+            competitorDomain: compDomain,
+          },
+          scopeId: params.scopeContext?.scopeId,
+          competitorTags: [comp.name],
+          competitorEvidence:
+            (item.evidence || '').trim() ||
+            `Scraped from competitor ${comp.name}${compDomain ? ` (${compDomain})` : ''} clientele / case-studies`,
+        });
+
+        if (cand) {
+          candidates.push(cand);
+          addedForComp++;
+        }
+      }
+    } catch (err) {
+      errReason = err instanceof Error ? err.message : String(err);
+    }
+
+    sourceStats.push({
+      sourceId,
+      sourceName: `Competitor Clientele (${comp.name})`,
+      accessPattern: 'BROWSER_SPA_GROUNDED',
+      outcome: addedForComp > 0 ? 'WORKED' : 'FAILED',
+      discoveredCount: addedForComp,
+      errorReason: addedForComp > 0 ? '' : (errReason || `No net-new matching clients found for ${comp.name}.`).slice(0, 400),
+      modelMeta: compModelMeta,
+    });
+  }
+
+  logTechEvent({
+    subsystem: 'service',
+    level: candidates.length > 0 ? 'info' : 'warn',
+    source: 'discovery.competitors',
+    message: `Competitor clientele scan finished across ${entries.length} competitor(s): ${candidates.length} candidate(s)`,
+    details: { competitors: entries.map((e) => e.name), discovered: candidates.length },
+  });
+
+  return { candidates, sourceStats };
 }
 
 export async function discoverCandidates(params: {
@@ -1936,6 +2307,8 @@ export async function discoverCandidates(params: {
   aiMode?: AiEvaluationMode;
   modelPolicy?: Partial<ModelPolicyConfig>;
   fallbackApiKey?: string;
+  skipGapFill?: boolean;
+  deadlineMs?: number;
 }): Promise<{
   candidates: DiscoveredCandidate[];
   errors: string[];
@@ -1943,6 +2316,11 @@ export async function discoverCandidates(params: {
   excludedSkippedCount: number;
   mandatorySourcesCount: number;
 }> {
+  const startedAt = Date.now();
+  const softDeadlineMs = Math.max(12_000, Math.min(52_000, Number(params.deadlineMs) || 42_000));
+  const remainingBudgetMs = () => Math.max(0, softDeadlineMs - (Date.now() - startedAt));
+  const hasTimeRemaining = (minMs = 4000) => remainingBudgetMs() >= minMs;
+
   const aiMode: AiEvaluationMode = params.aiMode || 'lite_hybrid';
   const hasManualInput = Boolean(params.manualInput && params.manualInput.trim());
   const scopeId = params.scopeContext?.scopeId;
@@ -1976,15 +2354,21 @@ export async function discoverCandidates(params: {
     : buildExcludedDomainSet(params.excludeDomains);
 
   const allCandidates: DiscoveredCandidate[] = [];
+  const mandatoryBuckets = new Map<string, DiscoveredCandidate[]>();
+  const secondaryCandidates: DiscoveredCandidate[] = [];
   const seenKeys = new Set<string>();
   const errors: string[] = [];
   const sourceStats: DiscoverySourceStat[] = [];
   let excludedSkippedCount = 0;
 
-  const pushUnique = (list: DiscoveredCandidate[], respectExclusion = true) => {
+  const pushUnique = (
+    list: DiscoveredCandidate[],
+    respectExclusion = true,
+    mandatoryBucketId?: string,
+  ) => {
     let added = 0;
     for (const item of list) {
-      // Strictly reject generic articles, news portals, editorial blogs, and off-mode entries
+      // Strictly reject raw URL links, generic articles, news portals, editorial blogs, and off-mode entries
       // (bare institutions on person-only scopes; non-entities on all scopes)
       if (respectExclusion && !filterCandidateForScope(item, params.scopeContext)) {
         continue;
@@ -2002,11 +2386,29 @@ export async function discoverCandidates(params: {
         const personKey = targeting.isPersonOnly
           ? extractPrimaryNameSegment(item.companyName)
           : undefined;
-        allCandidates.push({
+        const normalized: DiscoveredCandidate = {
           ...item,
           leadId: generateLeadId(item.domain, scopeId, personKey),
-        });
+        };
+        allCandidates.push(normalized);
+        if (mandatoryBucketId) {
+          const bucket = mandatoryBuckets.get(mandatoryBucketId) || [];
+          bucket.push(normalized);
+          mandatoryBuckets.set(mandatoryBucketId, bucket);
+        } else {
+          secondaryCandidates.push(normalized);
+        }
         added++;
+      } else if (item.competitorTags && item.competitorTags.length > 0) {
+        const existing = allCandidates.find(
+          (c) => buildCandidateDedupeKey(c, targeting.isPersonOnly) === dedupeKey,
+        );
+        if (existing) {
+          existing.competitorTags = mergeCompetitorTags(existing.competitorTags, item.competitorTags);
+          if (item.competitorEvidence && !existing.competitorEvidence) {
+            existing.competitorEvidence = item.competitorEvidence;
+          }
+        }
       }
     }
     return added;
@@ -2027,25 +2429,219 @@ export async function discoverCandidates(params: {
     });
   }
 
-  // 2. Built-in sources (all 14 mandatory on batch runs)
+  // 2. MANDATORY SCOPE SOURCE URLs (HIGHEST PRIORITY)
+  //    Every enabled custom source URL identified during scope setup MUST be fetched & harvested
+  //    on every run — never skipped when earlier sources hit quota, and never crowded out by built-in directories.
+  const enabledCustomSources = hasManualInput
+    ? []
+    : (params.customSources || []).filter((c) => c.enabled);
+  const mandatorySourceOrder = enabledCustomSources.map((c) => c.sourceId);
+  const perCustomQuota =
+    enabledCustomSources.length > 0
+      ? Math.min(45, Math.max(12, Math.ceil((targetTotalLeads * 1.25) / enabledCustomSources.length)))
+      : 25;
+
+  const processMandatoryCustomSource = async (custom: CustomSourceRecord, cIdx: number) => {
+    let addedCount = 0;
+    let directError = '';
+    let fetchedPageText = '';
+    let detectedPattern: CustomSourceRecord['accessPattern'] = custom.accessPattern;
+    let fallbackHtmlAnchorCandidates: DiscoveredCandidate[] = [];
+    let customModelMeta: DiscoverySourceStat['modelMeta'];
+    let usedAiSourceExtraction = false;
+
+    const allowGrounding = params.scopeContext?.enableSearchGrounding ?? true;
+    const rawCssSelector = (custom.cssLinkSelector || '').trim();
+    const hasExplicitSelector = Boolean(
+      rawCssSelector && rawCssSelector.toLowerCase() !== 'a[href^="http"]',
+    );
+
+    try {
+      const directMeta = await runCustomSourceWithMeta(
+        custom,
+        Math.max(perCustomQuota, targetTotalLeads),
+        params.scopeContext,
+        7000,
+      );
+      detectedPattern = directMeta.detectedPattern;
+      fetchedPageText = directMeta.cleanMainText || '';
+
+      // For unstructured HTML pages without an explicit CSS link selector, outbound <a href> links often
+      // include press clippings, event banners, or partner promos. Keep structured JSON-LD entities directly,
+      // and hold raw HTML anchor links as an offline fallback while AI extracts ONLY real Companies or People!
+      const isUnstructuredHtml =
+        detectedPattern === 'SSR_HTML' &&
+        !hasExplicitSelector &&
+        Boolean(custom.endpointUrl) &&
+        (allowGrounding || fetchedPageText.length >= 120);
+
+      if (isUnstructuredHtml) {
+        const structuredDirect: DiscoveredCandidate[] = [];
+        const rawAnchorDirect: DiscoveredCandidate[] = [];
+        for (const cand of directMeta.candidates) {
+          if (cand.rawCardPayload.includes('"extractionMethod":"json_ld"')) {
+            structuredDirect.push(cand);
+          } else {
+            rawAnchorDirect.push(cand);
+          }
+        }
+        addedCount = pushUnique(structuredDirect, true, custom.sourceId);
+        fallbackHtmlAnchorCandidates = rawAnchorDirect;
+      } else {
+        addedCount = pushUnique(directMeta.candidates, true, custom.sourceId);
+      }
+    } catch (err) {
+      directError = err instanceof Error ? err.message : String(err);
+    }
+
+    // MANDATORY AI ENTITY EXTRACTION / GROUNDED HARVEST FOR EVERY SCOPE SOURCE URL:
+    // Whenever a mandatory scope URL returned fewer than its fair per-source quota (e.g. association homepage,
+    // text-only directory, table of company/person names, 403/Cloudflare block, or JS-rendered SPA),
+    // extract strictly Company Names or Person Names from the fetched page content + Search Grounding.
+    // NEVER gated by `allCandidates.length < targetTotalLeads` so EVERY scope URL is mandatorily harvested!
+    const shouldRunAiOnSource =
+      !hasManualInput &&
+      custom.accessPattern !== 'MANUAL_LIST' &&
+      Boolean(custom.endpointUrl) &&
+      addedCount < perCustomQuota &&
+      (allowGrounding || fetchedPageText.length >= 120) &&
+      hasTimeRemaining(4500);
+
+    if (shouldRunAiOnSource) {
+      try {
+        const localExcluded = new Set<string>([...excludedSet, ...seenKeys]);
+        const sampleAvoid = Array.from(localExcluded).slice(-80);
+        const cityFocus = regionClusters[(runSeed + cIdx) % regionClusters.length];
+        const aiTimeoutMs = Math.min(20_000, Math.max(7_000, remainingBudgetMs() - 1500));
+        const grounded = await discoverCustomSourceGrounded({
+          source: custom,
+          scopeContext: params.scopeContext,
+          limit: Math.max(14, perCustomQuota - addedCount),
+          cityFocus,
+          excludedSample: sampleAvoid,
+          excludedSet: localExcluded,
+          fetchedPageText,
+          useSearchGrounding: allowGrounding,
+          aiMode,
+          modelPolicy: params.modelPolicy,
+          fallbackApiKey: params.fallbackApiKey,
+          timeoutMs: aiTimeoutMs,
+        });
+        const groundedAdded = pushUnique(grounded.candidates, true, custom.sourceId);
+        addedCount += groundedAdded;
+        customModelMeta = grounded.modelMeta;
+        if (groundedAdded > 0) usedAiSourceExtraction = true;
+      } catch (gErr) {
+        if (!directError) {
+          directError = gErr instanceof Error ? gErr.message : String(gErr);
+        }
+      }
+    }
+
+    // Only fall back to strictly filtered <main> HTML anchor candidates if AI entity extraction yielded 0 leads
+    if (addedCount === 0 && fallbackHtmlAnchorCandidates.length > 0) {
+      addedCount += pushUnique(fallbackHtmlAnchorCandidates, true, custom.sourceId);
+    }
+
+    if (addedCount === 0 && directError) {
+      errors.push(`${custom.name}: ${directError}`);
+    }
+
+    sourceStats.push({
+      sourceId: custom.sourceId,
+      sourceName: custom.name,
+      accessPattern: usedAiSourceExtraction ? 'BROWSER_SPA_GROUNDED' : custom.accessPattern,
+      outcome: addedCount > 0 ? 'WORKED' : 'FAILED',
+      discoveredCount: addedCount,
+      errorReason:
+        addedCount > 0
+          ? ''
+          : (directError || 'Mandatory scope source URL returned 0 matching entities.').slice(0, 500),
+      modelMeta: customModelMeta,
+    });
+  };
+
+  if (enabledCustomSources.length > 0) {
+    const customConcurrency = Math.min(3, enabledCustomSources.length);
+    let nextCustomIdx = 0;
+    await Promise.all(
+      Array.from({ length: customConcurrency }, async () => {
+        while (nextCustomIdx < enabledCustomSources.length) {
+          const idx = nextCustomIdx++;
+          const custom = enabledCustomSources[idx];
+          try {
+            await processMandatoryCustomSource(custom, idx);
+          } catch (unhandledErr) {
+            const reason =
+              unhandledErr instanceof Error ? unhandledErr.message : String(unhandledErr);
+            errors.push(`${custom.name}: ${reason}`);
+            sourceStats.push({
+              sourceId: custom.sourceId,
+              sourceName: custom.name,
+              accessPattern: custom.accessPattern,
+              outcome: 'FAILED',
+              discoveredCount: 0,
+              errorReason: reason.slice(0, 500),
+            });
+          }
+        }
+      }),
+    );
+  }
+
+  // 2b. COMPULSORY COMPETITOR CLIENTELE HARVESTING
+  //     Whenever a scope lists competitors, scrape their clienteles / case-studies / search grounding
+  //     and treat discovered fits as mandatory priority candidates tagged with competitor attribution.
+  const scopeCompetitors = !hasManualInput
+    ? (params.scopeContext?.competitors || []).filter((c) => typeof c === 'string' && c.trim().length > 0)
+    : [];
+  if (scopeCompetitors.length > 0 && hasTimeRemaining(5000)) {
+    try {
+      const compRes = await discoverCompetitorClienteleCandidates({
+        competitors: scopeCompetitors,
+        scopeContext: params.scopeContext,
+        maxPerCompetitor: Math.min(18, Math.max(6, Math.ceil(targetTotalLeads / Math.max(1, scopeCompetitors.length)))),
+        excludedSet: new Set<string>([...excludedSet, ...seenKeys]),
+        aiMode,
+        modelPolicy: params.modelPolicy,
+        fallbackApiKey: params.fallbackApiKey,
+      });
+      const compBucketId = 'competitor_clientele';
+      if (compRes.candidates.length > 0) {
+        mandatorySourceOrder.push(compBucketId);
+        pushUnique(compRes.candidates, true, compBucketId);
+      }
+      sourceStats.push(...compRes.sourceStats);
+    } catch (compErr) {
+      errors.push(
+        `Competitor Clientele: ${compErr instanceof Error ? compErr.message : String(compErr)}`,
+      );
+    }
+  }
+
+  // 3. Built-in sources (run on default scope or whenever configured built-in sources are needed)
   const activeBuiltinDefs = effectiveBuiltinSourceIds
     .map((id) => BUILTIN_DISCOVERY_SOURCES.find((s) => s.id === id))
     .filter((d): d is (typeof BUILTIN_DISCOVERY_SOURCES)[number] => Boolean(d));
 
+  const shouldRunBuiltins =
+    activeBuiltinDefs.length > 0 &&
+    (Boolean(params.enforceAllBuiltinSources) ||
+      enabledCustomSources.length === 0 ||
+      allCandidates.length < targetTotalLeads);
+
+  const remainingForBuiltins = Math.max(10, targetTotalLeads - allCandidates.length);
   const perSourceQuota =
     activeBuiltinDefs.length > 1
-      ? Math.max(8, Math.ceil((targetTotalLeads * 1.2) / activeBuiltinDefs.length))
-      : Math.min(targetTotalLeads, 35);
+      ? Math.max(8, Math.ceil((remainingForBuiltins * 1.2) / activeBuiltinDefs.length))
+      : Math.min(remainingForBuiltins, 35);
 
-  const excludedSampleBase = Array.from(excludedSet).slice(-80);
   const directFoundBySource = new Map<string, DiscoveredCandidate[]>();
   const modelMetaBySource = new Map<string, DiscoverySourceStat['modelMeta']>();
   const errorBySource = new Map<string, string>();
 
-  if (activeBuiltinDefs.length > 0) {
-    // 2a. Direct registry/SSR crawlers run concurrently (0 AI tokens):
-    //     - Google Partners Registry (JSON API -> HTML/JSON-LD/state/profile crawl)
-    //     - Shopify Partner Directories (SSR HTML with India location check)
+  if (shouldRunBuiltins) {
+    // 3a. Direct registry/SSR crawlers run concurrently (0 AI tokens):
     const directDefs = activeBuiltinDefs.filter(
       (def) => def.accessPattern === 'JSON_API' || def.accessPattern === 'SSR_HTML',
     );
@@ -2086,7 +2682,7 @@ export async function discoverCandidates(params: {
       addedPerSource.set(def.id, added);
     }
 
-    // 2b. Group built-in sources needing leads into 3 cohesive batches (only 3 Gemini API calls total!)
+    // 3b. Group built-in sources needing leads into cohesive batches
     const batchGroups: Array<{ label: string; ids: string[] }> = [
       {
         label: 'Google Partners Registry & GoodFirms India',
@@ -2161,8 +2757,8 @@ export async function discoverCandidates(params: {
       })
       .filter((b) => b.entries.length > 0);
 
-    // Execute batches sequentially (3 fast calls -> ~3-5s total, zero RPM bursts, progressive dedupe!)
     for (const batch of activeBatches) {
+      if (!hasTimeRemaining(6000)) break;
       const localExcluded = new Set<string>([...excludedSet, ...seenKeys]);
       const sampleAvoid = Array.from(localExcluded).slice(-90);
       try {
@@ -2221,7 +2817,6 @@ export async function discoverCandidates(params: {
       }
     }
 
-    // Build initial sourceStats for all active built-in sources
     for (const def of activeBuiltinDefs) {
       const count = addedPerSource.get(def.id) || 0;
       const errReason = errorBySource.get(def.id) || '';
@@ -2242,86 +2837,9 @@ export async function discoverCandidates(params: {
     }
   }
 
-  // 3. Custom sources (direct crawl + automatic Gemini Search-Grounded fallback when blocked/JS-rendered)
-  const enabledCustomSources = (params.customSources || []).filter((c) => c.enabled);
-  const perCustomQuota =
-    enabledCustomSources.length > 0
-      ? Math.min(45, Math.max(18, Math.ceil((targetTotalLeads * 1.15) / enabledCustomSources.length)))
-      : 25;
-
-  for (let cIdx = 0; cIdx < enabledCustomSources.length; cIdx++) {
-    const custom = enabledCustomSources[cIdx];
-    let addedCount = 0;
-    let directError = '';
-    let customModelMeta: DiscoverySourceStat['modelMeta'];
-    let usedGroundedFallback = false;
-
-    try {
-      const found = await runCustomSource(custom, targetTotalLeads);
-      addedCount = pushUnique(found, true);
-    } catch (err) {
-      directError = err instanceof Error ? err.message : String(err);
-    }
-
-    // If a web directory URL returned 403/timeout/JS-only HTML (or only institution links on a person-only scope),
-    // automatically run Google Search-grounded discovery targeting that directory + scope audience!
-    const shouldUseGroundedFallback =
-      !hasManualInput &&
-      custom.accessPattern !== 'MANUAL_LIST' &&
-      Boolean(custom.endpointUrl) &&
-      (params.scopeContext?.enableSearchGrounding ?? true) &&
-      addedCount < Math.min(14, perCustomQuota) &&
-      allCandidates.length < targetTotalLeads;
-
-    if (shouldUseGroundedFallback) {
-      try {
-        const localExcluded = new Set<string>([...excludedSet, ...seenKeys]);
-        const sampleAvoid = Array.from(localExcluded).slice(-80);
-        const cityFocus = regionClusters[(runSeed + cIdx) % regionClusters.length];
-        const grounded = await discoverCustomSourceGrounded({
-          source: custom,
-          scopeContext: params.scopeContext,
-          limit: Math.max(18, perCustomQuota - addedCount),
-          cityFocus,
-          excludedSample: sampleAvoid,
-          excludedSet: localExcluded,
-          aiMode,
-          modelPolicy: params.modelPolicy,
-          fallbackApiKey: params.fallbackApiKey,
-        });
-        const groundedAdded = pushUnique(grounded.candidates, true);
-        addedCount += groundedAdded;
-        customModelMeta = grounded.modelMeta;
-        if (groundedAdded > 0) usedGroundedFallback = true;
-      } catch (gErr) {
-        if (!directError) {
-          directError = gErr instanceof Error ? gErr.message : String(gErr);
-        }
-      }
-    }
-
-    if (addedCount === 0 && directError) {
-      errors.push(`${custom.name}: ${directError}`);
-    }
-
-    sourceStats.push({
-      sourceId: custom.sourceId,
-      sourceName: custom.name,
-      accessPattern: usedGroundedFallback ? 'BROWSER_SPA_GROUNDED' : custom.accessPattern,
-      outcome: addedCount > 0 ? 'WORKED' : 'FAILED',
-      discoveredCount: addedCount,
-      errorReason:
-        addedCount > 0
-          ? ''
-          : (directError || 'Custom connector returned 0 net-new leads.').slice(0, 500),
-      modelMeta: customModelMeta,
-    });
-  }
-
-  // 4. Gap-Fill Rounds to reliably hit targetTotalLeads
-  if (!hasManualInput && allCandidates.length < targetTotalLeads) {
+  // 4. Gap-Fill Rounds to reliably hit targetTotalLeads (skipped when caller orchestrates chunked discovery)
+  if (!params.skipGapFill && !hasManualInput && allCandidates.length < targetTotalLeads && hasTimeRemaining(7000)) {
     if (customScope || activeBuiltinDefs.length === 0 || targeting.isPersonOnly) {
-      // Scope-Aware Grounded Web Discovery rounds driven directly by the scope's target audience
       const effectiveScopeContext: DiscoveryScopeContext = params.scopeContext || {
         scopeName: 'Custom Target Scope',
         description: enabledCustomSources.map((s) => `${s.name} (${s.endpointUrl})`).join('; '),
@@ -2331,7 +2849,11 @@ export async function discoverCandidates(params: {
       let scopeMeta: DiscoverySourceStat['modelMeta'];
       let scopeError = '';
 
-      for (let round = 0; round < maxScopeRounds && allCandidates.length < targetTotalLeads; round++) {
+      for (
+        let round = 0;
+        round < maxScopeRounds && allCandidates.length < targetTotalLeads && hasTimeRemaining(7000);
+        round++
+      ) {
         const remaining = targetTotalLeads - allCandidates.length;
         const combinedExcluded = new Set<string>([...excludedSet, ...seenKeys]);
         const sampleAvoid = Array.from(combinedExcluded).slice(-100);
@@ -2371,9 +2893,13 @@ export async function discoverCandidates(params: {
             : (scopeError || 'Audience search returned 0 net-new leads.').slice(0, 500),
         modelMeta: scopeMeta,
       });
-    } else if (activeBuiltinDefs.length > 0) {
+    } else if (activeBuiltinDefs.length > 0 && shouldRunBuiltins) {
       const maxFillRounds = 2;
-      for (let round = 0; round < maxFillRounds && allCandidates.length < targetTotalLeads; round++) {
+      for (
+        let round = 0;
+        round < maxFillRounds && allCandidates.length < targetTotalLeads && hasTimeRemaining(7000);
+        round++
+      ) {
         const remaining = targetTotalLeads - allCandidates.length;
         const combinedExcluded = new Set<string>([...excludedSet, ...seenKeys]);
         const sampleAvoid = Array.from(combinedExcluded).slice(-100);
@@ -2431,17 +2957,44 @@ export async function discoverCandidates(params: {
     }
   }
 
-  // Trim cleanly to targetTotalLeads (e.g. exact 100-150 net-new leads per batch)
+  // 5. Fair Round-Robin Selection across all mandatory scope sources first, then secondary sources
   const finalCandidates = hasManualInput
     ? allCandidates
-    : allCandidates.slice(0, targetTotalLeads);
+    : selectBalancedCandidates({
+        mandatorySourceOrder,
+        mandatoryBuckets,
+        secondaryCandidates,
+        targetTotalLeads,
+        personOnly: targeting.isPersonOnly,
+      });
 
-  // Order sourceStats to match BUILTIN_DISCOVERY_SOURCES order for clean UI display
-  const sourceOrder = new Map(BUILTIN_DISCOVERY_SOURCES.map((s, i) => [s.id, i]));
+  // Order sourceStats: mandatory scope custom sources first, then built-in sources, then gap-fill
+  const customOrder = new Map(mandatorySourceOrder.map((id, i) => [id, i]));
+  const builtinOrder = new Map(BUILTIN_DISCOVERY_SOURCES.map((s, i) => [s.id, 100 + i]));
   sourceStats.sort((a, b) => {
-    const ia = sourceOrder.has(a.sourceId) ? sourceOrder.get(a.sourceId)! : 999;
-    const ib = sourceOrder.has(b.sourceId) ? sourceOrder.get(b.sourceId)! : 999;
-    return ia - ib;
+    const rank = (id: string) =>
+      customOrder.has(id)
+        ? customOrder.get(id)!
+        : builtinOrder.has(id)
+          ? builtinOrder.get(id)!
+          : 999;
+    return rank(a.sourceId) - rank(b.sourceId);
+  });
+
+  logTechEvent({
+    subsystem: 'service',
+    level: errors.length > 0 && finalCandidates.length === 0 ? 'warn' : 'info',
+    source: 'discovery.discoverCandidates',
+    message: `Discovery completed: ${finalCandidates.length} candidates selected (${sourceStats.filter((s) => s.outcome === 'WORKED').length}/${sourceStats.length} sources worked)`,
+    durationMs: Date.now() - startedAt,
+    scopeId,
+    details: {
+      totalDiscovered: allCandidates.length,
+      selectedCount: finalCandidates.length,
+      excludedSkippedCount,
+      competitorTagged: finalCandidates.filter((c) => (c.competitorTags || []).length > 0).length,
+      errorCount: errors.length,
+    },
   });
 
   return {
@@ -2449,6 +3002,6 @@ export async function discoverCandidates(params: {
     errors,
     sourceStats,
     excludedSkippedCount,
-    mandatorySourcesCount: activeBuiltinDefs.length,
+    mandatorySourcesCount: enabledCustomSources.length + (shouldRunBuiltins ? activeBuiltinDefs.length : 0),
   };
 }

@@ -16,6 +16,7 @@ const VALID_TABS: NavTab[] = [
   'ai-settings',
   'rules',
   'admin-access',
+  'tech-logs',
 ];
 
 const VALID_SHEETS: AuditSheetCategory[] = [

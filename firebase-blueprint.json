@@ -23,6 +23,7 @@
         "enableSearchGrounding": { "type": "boolean" },
         "dailyEmailTarget": { "type": "integer", "description": "Optional per-scope daily email contacts goal (1 to 5000)." },
         "targetAudiences": { "type": "array", "description": "Multi-select target audience categories (Businesses, Individuals, and scope-specific categories)." },
+        "competitors": { "type": "array", "description": "Optional list of competitor names or domains (up to 30) whose clienteles are scraped and tagged on matching leads." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -88,6 +89,8 @@
         "crmExternalUrl": { "type": "string", "maxLength": 600 },
         "lastMcpSyncAt": { "type": "string", "maxLength": 60 },
         "mcpEnrichedCount": { "type": "integer" },
+        "competitorTags": { "type": "array", "description": "Matched competitor names already working with this company/lead." },
+        "competitorEvidence": { "type": "string", "maxLength": 1200, "description": "Snippets/URLs evidencing competitor relationship." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -436,15 +439,15 @@
     },
     "AccessGrant": {
       "title": "AccessGrant",
-      "description": "Admin-managed email access control grant supporting Super Admin (all scopes + full chat control), Tech User (per-scope + code/file suggestions & edits via chat), and Business User (per-scope live app features only).",
+      "description": "Admin-managed email access control grant supporting 2 persona views (Super Admin View, Business View) and 2 right levels (Full Access vs Read-Only Access).",
       "type": "object",
       "properties": {
         "grantId": { "type": "string", "minLength": 5, "maxLength": 254, "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$" },
         "email": { "type": "string", "minLength": 5, "maxLength": 254, "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$" },
         "displayName": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["viewer", "operator", "admin"] },
-        "userType": { "type": "string", "enum": ["business", "tech", "super_admin"], "description": "Primary persona tier: super_admin (Global Admin, allScopes=true), tech (code & file editing in chat), or business (live app features only)." },
-        "allowedUserTypes": { "type": "array", "description": "Optional list of personas this user may switch between (super_admin holds all 3; non-super-admins hold any subset of tech and business)." },
+        "userType": { "type": "string", "enum": ["business", "tech", "super_admin"], "description": "Primary persona tier: super_admin (Global Admin, allScopes=true) or business (Business View). Legacy 'tech' values normalize to business." },
+        "allowedUserTypes": { "type": "array", "description": "Switchable personas: super_admin holds ['super_admin', 'business']; Business Users hold ['business']." },
         "isActive": { "type": "boolean" },
         "allScopes": { "type": "boolean", "description": "Must be false unless role is admin (Super Admin only)." },
         "allowedScopeIds": { "type": "array" },
@@ -527,6 +530,62 @@
         "connectorName", "toolName", "lifecycleStage", "status", "summary",
         "extractedDataJson", "durationMs", "createdAt"
       ]
+    },
+    "AppVersionChange": {
+      "title": "AppVersionChange",
+      "description": "Immutable application version management & configuration change audit trail record.",
+      "type": "object",
+      "properties": {
+        "changeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "appVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "actorRole": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "enum": ["scope", "rule", "source", "access_grant", "ai_policy", "mcp", "database_sync", "system"] },
+        "action": { "type": "string", "enum": ["create", "update", "delete", "sync", "config"] },
+        "targetId": { "type": "string", "maxLength": 200 },
+        "targetName": { "type": "string", "maxLength": 240 },
+        "scopeId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 1000 },
+        "beforeJson": { "type": "string", "maxLength": 6000 },
+        "afterJson": { "type": "string", "maxLength": 6000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "changeId", "appVersion", "actorUid", "actorEmail", "actorRole",
+        "category", "action", "targetId", "targetName", "summary",
+        "beforeJson", "afterJson", "createdAt"
+      ]
+    },
+    "PipelineRunTechLog": {
+      "title": "PipelineRunTechLog",
+      "description": "Persisted technical observability log capturing AI, API, bot, crawler, and MCP calls scoped to a pipeline run.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 60 },
+        "level": { "type": "string", "enum": ["info", "warn", "error"] },
+        "subsystem": { "type": "string", "maxLength": 40 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "method": { "type": "string", "maxLength": 16 },
+        "path": { "type": "string", "maxLength": 400 },
+        "status": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "provider": { "type": "string", "maxLength": 80 },
+        "model": { "type": "string", "maxLength": 120 },
+        "targetUrl": { "type": "string", "maxLength": 600 },
+        "domain": { "type": "string", "maxLength": 255 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "details": { "type": "string", "maxLength": 2500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "logId", "ownerId", "runId", "scopeId", "timestamp", "level",
+        "subsystem", "message", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -569,6 +628,14 @@
     "/pipelineRuns/{runId}/auditEntries/{entryId}": {
       "schema": { "$ref": "#/entities/RunAuditEntry" },
       "description": "Granular 7-sheet run audit trail records."
+    },
+    "/pipelineRuns/{runId}/techLogs/{logId}": {
+      "schema": { "$ref": "#/entities/PipelineRunTechLog" },
+      "description": "Technical observability logs (AI, APIs, crawlers, bots, services) captured for each pipeline run."
+    },
+    "/appVersions/{changeId}": {
+      "schema": { "$ref": "#/entities/AppVersionChange" },
+      "description": "Application version management & configuration change audit trail."
     },
     "/dailyConfigs/{configId}": {
       "schema": { "$ref": "#/entities/DailyConfig" },

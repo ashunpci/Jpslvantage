@@ -14,6 +14,7 @@ import type {
 import { extractEmails, extractPhones } from './crawler.ts';
 import { extractJsonFromModelText, generateWithModelPolicy, Type } from './gemini.ts';
 import { assertSafeOutboundUrl, safeFetch } from './ssrf.ts';
+import { logTechEvent } from './techLogger.ts';
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const OFFICIAL_MCP_REGISTRY_URL = 'https://registry.modelcontextprotocol.io/v0/servers';
@@ -237,21 +238,40 @@ export async function inspectMcpServer(params: McpConnectionParams): Promise<Mcp
           t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : undefined,
       }));
 
+    const durationMs = Date.now() - startedAt;
+    logTechEvent({
+      subsystem: 'mcp',
+      source: 'mcp.inspect',
+      message: `Inspected MCP server (${tools.length} tool(s))`,
+      durationMs,
+      details: { endpointUrl: params.endpointUrl, serverName: initRes.parsed.result?.serverInfo?.name, toolsCount: tools.length },
+    });
+
     return {
       ok: true,
       protocolVersion: initRes.parsed.result?.protocolVersion || MCP_PROTOCOL_VERSION,
       serverName: initRes.parsed.result?.serverInfo?.name || 'MCP Server',
       serverVersion: initRes.parsed.result?.serverInfo?.version || '',
       tools,
-      latencyMs: Date.now() - startedAt,
+      latencyMs: durationMs,
       message: `Connected (${tools.length} tool${tools.length === 1 ? '' : 's'} discovered).`,
     };
   } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const msg = err instanceof Error ? err.message : 'Could not connect to MCP server.';
+    logTechEvent({
+      subsystem: 'mcp',
+      level: 'error',
+      source: 'mcp.inspect',
+      message: `MCP inspect failed: ${msg}`,
+      durationMs,
+      details: { endpointUrl: params.endpointUrl },
+    });
     return {
       ok: false,
       tools: [],
-      latencyMs: Date.now() - startedAt,
-      message: err instanceof Error ? err.message : 'Could not connect to MCP server.',
+      latencyMs: durationMs,
+      message: msg,
     };
   }
 }
@@ -579,21 +599,48 @@ export async function executeMcpToolForLead(params: {
     const summary =
       extracted.summaryAppend ||
       `Executed ${cleanToolName} successfully (${rawContentText.length} chars returned).`;
+    const durationMs = Date.now() - startedAt;
+
+    logTechEvent({
+      subsystem: 'mcp',
+      source: 'mcp.execute',
+      message: `Executed MCP tool ${cleanToolName} for ${params.lead.domain || params.lead.companyName}`,
+      durationMs,
+      leadId: params.lead.leadId,
+      domain: params.lead.domain,
+      details: {
+        endpointUrl: params.connection.endpointUrl,
+        emails: extracted.emails.length,
+        phones: extracted.phones.length,
+        contacts: extracted.contacts.length,
+      },
+    });
 
     return {
       ok: true,
       toolName: cleanToolName,
-      durationMs: Date.now() - startedAt,
+      durationMs,
       summary: summary.slice(0, 500),
       rawContentText: rawContentText.slice(0, 8000),
       extracted,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'MCP execution failed.';
+    const durationMs = Date.now() - startedAt;
+    logTechEvent({
+      subsystem: 'mcp',
+      level: 'error',
+      source: 'mcp.execute',
+      message: `MCP tool ${cleanToolName} failed: ${msg}`,
+      durationMs,
+      leadId: params.lead.leadId,
+      domain: params.lead.domain,
+      details: { endpointUrl: params.connection.endpointUrl },
+    });
     return {
       ok: false,
       toolName: cleanToolName,
-      durationMs: Date.now() - startedAt,
+      durationMs,
       summary: msg.slice(0, 400),
       rawContentText: '',
       extracted: { emails: [], phones: [], contacts: [], summaryAppend: '', crmExternalUrl: '' },
@@ -944,6 +991,13 @@ Rules:
     seenKeys.add(key);
     deduped.push(item);
   }
+
+  logTechEvent({
+    subsystem: 'mcp',
+    source: 'mcp.discover',
+    message: `MCP connector search "${q || perspective}" returned ${deduped.length} connector(s)`,
+    details: { registryCount: registryMatches.length, webDiscoveredCount: webMatches.length },
+  });
 
   return {
     connectors: deduped,

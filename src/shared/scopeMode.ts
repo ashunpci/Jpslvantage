@@ -59,16 +59,71 @@ const MEDIA_PUBLISHER_SCOPE_RE =
   /\b(news\s+publishers?|media\s+compan(?:y|ies)|newspapers?|publishing\s+houses?|magazines?|journalism|press\s+outlets?|editorial\s+publications?|broadcast\s+media)\b/i;
 
 const GENERIC_ANCHOR_OR_NAV_TITLE_RE =
-  /^(?:home|about|about\s+us|contact|contact\s+us|read\s+more|learn\s+more|click\s+here|view\s+all|see\s+all|see\s+more|show\s+more|know\s+more|explore\s+more|get\s+started|sign\s+up|sign\s+in|log\s*in|login|register|subscribe|download|privacy|privacy\s+policy|terms|terms\s+of\s+(?:use|service)|cookie\s+policy|disclaimer|sitemap|careers|jobs|blog|news|press|articles?|faq|faqs|help|support|documentation|docs|pricing|features|solutions|products|services|next|previous|back|share|tweet|facebook|linkedin|twitter|instagram|youtube|whatsapp)$/i;
+  /^(?:home|home\s+page|homepage|about|about\s+us|contact|contact\s+us|contact\s+sales|read\s+more|learn\s+more|click\s+here|view\s+all|see\s+all|see\s+more|show\s+more|know\s+more|explore\s+more|get\s+started|sign\s+up|sign\s+in|log\s*in|login|register|subscribe|download|downloads|download\s+app|download\s+pdf|download\s+brochure|view\s+brochure|privacy|privacy\s+policy|terms|terms\s+of\s+(?:use|service)|cookie\s+policy|disclaimer|sitemap|careers|jobs|blog|news|press|articles?|faq|faqs|help|support|documentation|docs|pricing|features|solutions|products|services|next|previous|back|share|tweet|facebook|linkedin|twitter|instagram|youtube|whatsapp|visit\s+website|official\s+website|official\s+site|company\s+website|visit\s+site|visit\s+page|view\s+website|view\s+site|view\s+profile|company\s+profile|open\s+link|external\s+link|website|web\s+site|web\s+page|webpage|link|url|more\s+info|more\s+information|view\s+details|see\s+details|details|view\s+more|read\s+article|read\s+full|read\s+post|full\s+story|apply\s+now|book\s+a\s+demo|book\s+demo|request\s+demo|schedule\s+demo|get\s+a\s+quote|get\s+quote|free\s+trial|start\s+free\s+trial|google\s+play|app\s+store|get\s+it\s+on\s+google\s+play|download\s+on\s+the\s+app\s+store|ios\s+app|android\s+app|follow\s+us|connect\s+with\s+us|join\s+us|watch\s+video|watch\s+now|listen\s+now|play\s+video|here|this\s+link|source|reference|citation|skip\s+to\s+content|menu|search|close|events?|reports?|publications?|resources?|gallery|videos?|media|awards?|summit|conference|webinars?|newsletter|members?|partners?|sponsors?|overview|initiatives?|committees?|circulars?|notifications?|announcements?|archive|archives)$/i;
+
+const CTA_PREFIX_LINK_LABEL_RE =
+  /^(?:visit\s+(?:our|the|company|official)?\s*(?:website|site|page)|go\s+to\s+|click\s+(?:here|to)\s+|powered\s+by\s+|built\s+with\s+|made\s+with\s+|designed\s+by\s+|hosted\s+by\s+|check\s+out\s+|open\s+in\s+new\s+tab)/i;
+
+const RAW_URL_OR_SCHEME_RE = /^(?:https?:\/\/|ftp:\/\/|mailto:|tel:|sms:|javascript:|data:|www\.)/i;
+const CONTAINS_URL_SCHEME_RE = /(?:https?:\/\/|ftp:\/\/|mailto:|javascript:)/i;
+const BARE_DOMAIN_OR_PATH_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|in|co|org|net|io|ai|gov|edu|uk|us|au|sg|ae|de|fr|ca|dev|app|tech|info|biz|me|tv|xyz|site|online|store|agency|digital|cloud|finance|health|media|news|page|link|ly|gg|cc|vc|sh|so)(?:\/[^\s]*)?(?:\?[^\s]*)?(?:#[^\s]*)?$/i;
+const ASSET_OR_DOC_FILENAME_RE =
+  /\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|tar|gz|jpe?g|png|gif|svg|webp|ico|css|js|xml|json|mp4|mp3|html?|php|aspx?|jsp)$/i;
 
 const ARTICLE_HEADLINE_OPENER_RE =
   /^(?:how\s+to\b|what\s+is\b|what\s+are\b|why\s+(?:do|does|is|are|should|you|businesses|india|companies)\b|when\s+to\b|where\s+to\b|guide\s+to\b|a\s+guide\s+to\b|complete\s+guide\b|ultimate\s+guide\b|beginner'?s?\s+guide\b|step[- ]by[- ]step\b|everything\s+you\s+need\s+to\s+know\b|explained\s*:|understanding\s+|all\s+about\s+|top\s+\d+\b|\d+\s+(?:best|top|ways|tips|reasons|things|steps|apps|platforms|companies|bill\s+pay)\b|best\s+\d+\b|best\s+(?:apps?|ways?|platforms?|tools?|sites?)\s+(?:to|for)\b|list\s+of\b|benefits\s+of\b|advantages\s+of\b|features\s+of\b|types\s+of\b|steps\s+to\b|check\s+how\s+to\b|here'?s?\s+(?:how|why|what)\b)/i;
 
 const ARTICLE_EDITORIAL_MARKER_RE =
-  /\b(?:news\s+update|breaking\s+news|latest\s+news|live\s+updates|press\s+release|blog\s+post|editorial|opinion\s+piece|full\s+list\s+of|step[- ]by[- ]step\s+guide|complete\s+guide|how\s+to\s+pay|explained\s+in\s+detail|updated\s+(?:in\s+)?20\d{2}|in\s+20\d{2}\s*[-:|])\b/i;
+  /\b(?:news\s+update|breaking\s+news|latest\s+news|live\s+updates|press\s+release|blog\s+post|editorial|opinion\s+piece|full\s+list\s+of|step[- ]by[- ]step\s+guide|complete\s+guide|how\s+to\s+pay|explained\s+in\s+detail|industry\s+report|annual\s+report|market\s+report|white\s*paper|case\s+study|fintech\s+festival|annual\s+summit|annual\s+conference|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d{2}|updated\s+(?:in\s+)?20\d{2}|in\s+20\d{2}\s*[-:|])\b/i;
 
 const NEWS_VERB_SENTENCE_RE =
-  /\b(?:announces|launches|introduces|expands|unveils|reports|raises|surges|crosses|allows|enables|mandates|directs|warns|says|explains|reveals|plans\s+to|set\s+to|expected\s+to|here\s+is\s+how|you\s+can\s+now)\b/i;
+  /\b(?:announces|launches|introduces|expands|unveils|reports|raises|surges|crosses|allows|enables|mandates|directs|warns|says|explains|reveals|buys|acquires|debuts|invests|signs|wins|plans\s+to|set\s+to|expected\s+to|here\s+is\s+how|you\s+can\s+now)\b/i;
+
+/**
+ * Cleans stray arrows, bullets, quotes, and excessive whitespace from an extracted company or person name.
+ */
+export function sanitizeExtractedEntityName(rawName: string): string {
+  return String(rawName || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s•·\-–—*>»›"'`]+/, '')
+    .replace(/[\s→↗»›>•·"'`]+$/, '')
+    .trim();
+}
+
+/**
+ * Returns true if the extracted name is actually a raw URL, bare domain/path string,
+ * document filename, pure symbol/number token, or generic CTA/navigation link label
+ * (e.g. "https://foo.com", "www.foo.in", "foo.com/about", "Visit Website", "Official Site").
+ */
+export function looksLikeUrlOrLinkLabel(rawName: string): boolean {
+  const clean = sanitizeExtractedEntityName(rawName);
+  if (!clean) return false;
+  if (clean.length < 2) return true;
+
+  // Must contain at least one alphabetic character (rejects "123", "→", "...", "4.9/5")
+  if (!/[A-Za-z]/.test(clean)) return true;
+
+  // Raw URLs, schemes, paths, or bare domain strings used as entity names
+  if (RAW_URL_OR_SCHEME_RE.test(clean) || CONTAINS_URL_SCHEME_RE.test(clean)) return true;
+  if (clean.startsWith('/') || clean.startsWith('#') || clean.startsWith('?')) return true;
+  if (ASSET_OR_DOC_FILENAME_RE.test(clean)) return true;
+
+  // A bare domain or domain/path string (e.g. "acme.in", "sub.acme.com/contact") with no spaces
+  if (!clean.includes(' ') && BARE_DOMAIN_OR_PATH_RE.test(clean)) {
+    return true;
+  }
+  // Even with trailing punctuation or path fragments like "acme.com / products"
+  if (/\b[a-z0-9-]+\.[a-z]{2,}\/[^\s]+/i.test(clean)) {
+    return true;
+  }
+
+  // Generic CTA / navigation link labels
+  if (GENERIC_ANCHOR_OR_NAV_TITLE_RE.test(clean)) return true;
+  if (CTA_PREFIX_LINK_LABEL_RE.test(clean)) return true;
+
+  return false;
+}
 
 /**
  * Returns true ONLY if the scope explicitly targets news/media/publishing companies.
@@ -87,14 +142,14 @@ export function scopeExplicitlyTargetsMediaPublishers(
 }
 
 /**
- * Returns true if a candidate title/name is clearly a generic article headline,
+ * Returns true if a candidate title/name is clearly a raw URL/link label, generic article headline,
  * how-to guide, listicle, news story, question, or UI navigation link rather than
  * a real company name or individual person's name.
  */
 export function looksLikeArticleOrGenericTitle(rawName: string): boolean {
-  const clean = String(rawName || '').replace(/\s+/g, ' ').trim();
+  const clean = sanitizeExtractedEntityName(rawName);
   if (!clean) return false;
-  if (GENERIC_ANCHOR_OR_NAV_TITLE_RE.test(clean)) return true;
+  if (looksLikeUrlOrLinkLabel(clean)) return true;
 
   // Company names and individual names do not end with a question mark
   if (clean.endsWith('?')) return true;

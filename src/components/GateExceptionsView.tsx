@@ -89,8 +89,8 @@ export function GateExceptionsView({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
-        <div>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3 sm:gap-4">
+        <div className="min-w-0 flex-1">
           {activeScope && (
             <p className="text-xs font-medium text-[#5A189A] mb-0.5">
               Scope · {activeScope.name}
@@ -102,11 +102,11 @@ export function GateExceptionsView({
           </p>
         </div>
 
-        <div className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg">
+        <div className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg shrink-0">
           <button
             type="button"
             onClick={() => setViewMode('exceptions')}
-            className={`px-3 py-2 sm:py-1.5 text-xs font-medium rounded-md whitespace-nowrap text-center ${
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap text-center ${
               viewMode === 'exceptions'
                 ? 'bg-[#5A189A] text-white'
                 : 'text-[#5C6470] hover:text-[#1A1A1A]'
@@ -117,7 +117,7 @@ export function GateExceptionsView({
           <button
             type="button"
             onClick={() => setViewMode('all')}
-            className={`px-3 py-2 sm:py-1.5 text-xs font-medium rounded-md whitespace-nowrap text-center ${
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap text-center ${
               viewMode === 'all'
                 ? 'bg-[#5A189A] text-white'
                 : 'text-[#5C6470] hover:text-[#1A1A1A]'

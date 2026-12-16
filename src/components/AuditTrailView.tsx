@@ -78,40 +78,67 @@ export function AuditTrailView({
   const effectiveScopeId = activeScopeId || filters.scopeId || scopes[0]?.scopeId || '';
   const activeScope = scopes.find((s) => s.scopeId === effectiveScopeId) || null;
 
-  const scopedRuns = effectiveScopeId
-    ? runs.filter((r) => r.scopeId === effectiveScopeId)
-    : runs;
-  const scopedLeads = effectiveScopeId
-    ? leads.filter((l) => l.scopeId === effectiveScopeId)
-    : leads;
+  const scopedRuns = useMemo(
+    () => (effectiveScopeId ? runs.filter((r) => r.scopeId === effectiveScopeId) : []),
+    [runs, effectiveScopeId],
+  );
+  const scopedLeads = useMemo(
+    () => (effectiveScopeId ? leads.filter((l) => l.scopeId === effectiveScopeId) : []),
+    [leads, effectiveScopeId],
+  );
 
-  const targetRunIds = (() => {
-    if (filters.runId === 'latest' || (!filters.runId && scopedRuns.length > 0)) {
-      return scopedRuns.slice(0, filters.runId === 'latest' ? 1 : 5).map((r) => r.runId);
+  // Guard against stale runId belonging to a previously selected scope
+  const safeRunId = useMemo(() => {
+    if (!filters.runId || filters.runId === 'latest') return filters.runId;
+    return scopedRuns.some((r) => r.runId === filters.runId) ? filters.runId : '';
+  }, [filters.runId, scopedRuns]);
+
+  const safeFilters = useMemo(
+    () => (safeRunId === filters.runId ? filters : { ...filters, runId: safeRunId }),
+    [filters, safeRunId],
+  );
+
+  const targetRunIds = useMemo(() => {
+    if (!effectiveScopeId || scopedRuns.length === 0) return [];
+    if (safeRunId === 'latest') {
+      return scopedRuns.slice(0, 1).map((r) => r.runId);
     }
-    if (filters.runId && scopedRuns.some((r) => r.runId === filters.runId)) {
-      return [filters.runId];
+    if (safeRunId && scopedRuns.some((r) => r.runId === safeRunId)) {
+      return [safeRunId];
     }
     return scopedRuns.slice(0, 5).map((r) => r.runId);
-  })();
+  }, [effectiveScopeId, scopedRuns, safeRunId]);
 
   const runKey = targetRunIds.join(',');
 
+  // Immediately clear stale UI state when switching scopes so another scope's entries never flash
+  useEffect(() => {
+    setEntries([]);
+    setExpandedId('');
+    setConfirmDeleteRun(false);
+    setConfirmDeleteLeadId(null);
+  }, [effectiveScopeId]);
+
   useEffect(() => {
     let cancelled = false;
-    if (targetRunIds.length === 0) {
+    if (!effectiveScopeId || targetRunIds.length === 0) {
       setEntries([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
+    setEntries([]);
     Promise.all(targetRunIds.map((rid) => fetchRunAuditEntries(rid)))
       .then((chunks) => {
         if (cancelled) return;
-        const merged = chunks.flat().sort((a, b) => {
-          const ta = toDateSafe(a.createdAt)?.getTime() || 0;
-          const tb = toDateSafe(b.createdAt)?.getTime() || 0;
-          return tb - ta;
-        });
+        const merged = chunks
+          .flat()
+          .filter((entry) => !effectiveScopeId || entry.scopeId === effectiveScopeId)
+          .sort((a, b) => {
+            const ta = toDateSafe(a.createdAt)?.getTime() || 0;
+            const tb = toDateSafe(b.createdAt)?.getTime() || 0;
+            return tb - ta;
+          });
         setEntries(merged);
       })
       .catch(() => {
@@ -124,7 +151,7 @@ export function AuditTrailView({
     return () => {
       cancelled = true;
     };
-  }, [runKey]);
+  }, [effectiveScopeId, runKey]);
 
   const activeSheet: AuditSheetCategory = filters.sheet || 'runOverview';
 
@@ -184,14 +211,18 @@ export function AuditTrailView({
             Scope · {activeScope.name}
           </p>
         )}
-        <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">7-Sheet Run Audit Trail</h1>
+        <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">Audit Trail</h1>
         <p className="text-xs sm:text-sm text-[#5C6470]">
-          Inspect exact WORKED, FAILED, and SKIPPED outcomes across all 7 operational dataset layers, including model fallback provenance.
+          Inspect exact WORKED, FAILED, and SKIPPED outcomes for{' '}
+          <span className="font-medium text-[#1A1A1A]">
+            {activeScope?.name || 'the selected scope'}
+          </span>{' '}
+          across all 7 operational layers, including model fallback provenance.
         </p>
       </div>
 
       <SharedFilterBar
-        filters={filters}
+        filters={safeFilters}
         scopes={scopes}
         runs={scopedRuns}
         activeScopeId={effectiveScopeId}

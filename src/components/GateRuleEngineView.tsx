@@ -178,19 +178,19 @@ export function GateRuleEngineView({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">Gate Rule Engine</h1>
           <p className="text-xs sm:text-sm text-[#5C6470]">
             Add, edit, toggle, or restore scope-bound ICP segments, Ordered Gates (G1–G7), Exclusions (E1–E15), and Proof Signals (S1–S7).
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 shrink-0">
           <select
             value={scope.scopeId}
             onChange={(e) => onSelectScope(e.target.value)}
-            className="w-full sm:w-auto px-3 py-2.5 sm:py-2 text-sm bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+            className="w-full sm:w-56 h-9 px-3 text-xs font-medium bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
           >
             {scopes.map((s) => (
               <option key={s.scopeId} value={s.scopeId}>
@@ -207,7 +207,7 @@ export function GateRuleEngineView({
                 onClick={() =>
                   onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: false })
                 }
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-2 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
                 title="Re-audit existing leads under current gates and run additional enrichment"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
@@ -219,7 +219,7 @@ export function GateRuleEngineView({
               type="button"
               disabled={restoring}
               onClick={handleRestore}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-2 text-xs font-medium border border-[#E5E7EB] bg-white rounded-md hover:bg-[#F5F6F8] disabled:opacity-50 whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium border border-[#E5E7EB] bg-white rounded-md hover:bg-[#F5F6F8] disabled:opacity-50 whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               {restoring ? 'Restoring...' : 'Restore Defaults'}
@@ -228,7 +228,7 @@ export function GateRuleEngineView({
             <button
               type="button"
               onClick={openNewForm}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
               Add Rule

@@ -135,9 +135,18 @@ export function DailyConsoleView({
   const activeParsedUpload =
     uploadTab === 'file' ? fileParsedResult : pasteParsedResult;
 
+  const activeScopeProgress =
+    progress && selectedScope && progress.scopeId === selectedScope.scopeId ? progress : null;
+  const otherRunningScope =
+    progress?.running && selectedScope && progress.scopeId !== selectedScope.scopeId
+      ? scopes.find((s) => s.scopeId === progress.scopeId) || null
+      : null;
+
   const pct =
-    progress && progress.totalCandidates > 0
-      ? Math.round((progress.processedCandidates / progress.totalCandidates) * 100)
+    activeScopeProgress && activeScopeProgress.totalCandidates > 0
+      ? Math.round(
+          (activeScopeProgress.processedCandidates / activeScopeProgress.totalCandidates) * 100,
+        )
       : 0;
 
   const friendlyPhaseLabel = (raw?: string): string => {
@@ -231,17 +240,17 @@ export function DailyConsoleView({
   return (
     <div className="space-y-6">
       {/* Header + Scope Picker + Full Pipeline Run */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">
-            Find Leads &amp; Stage Runner
+            Run Pipeline
           </h1>
           <p className="text-xs sm:text-sm text-[#5C6470]">
             Run the full harvesting pipeline, execute any individual stage on queued leads, or upload your own lead list to start Stage 2 directly.
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
           <select
             value={selectedScope?.scopeId || ''}
             disabled={isRunning}
@@ -251,7 +260,7 @@ export function DailyConsoleView({
               setUploadedFileName('');
               setUploadError('');
             }}
-            className="w-full sm:w-auto sm:min-w-[240px] px-3 py-2.5 sm:py-2 text-sm bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+            className="w-full sm:w-64 h-9 px-3 text-xs font-medium bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
           >
             {scopes.map((s) => (
               <option key={s.scopeId} value={s.scopeId}>
@@ -264,9 +273,9 @@ export function DailyConsoleView({
             <button
               type="button"
               onClick={onStopRun}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 text-sm font-medium bg-[#DC2626] text-white rounded-md hover:bg-[#B91C1C] whitespace-nowrap"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-9 px-4 text-xs font-semibold bg-[#DC2626] text-white rounded-md hover:bg-[#B91C1C] whitespace-nowrap shrink-0"
             >
-              <Square className="w-4 h-4" />
+              <Square className="w-3.5 h-3.5" />
               Stop Run
             </button>
           ) : (
@@ -275,9 +284,9 @@ export function DailyConsoleView({
               <button
                 type="button"
                 onClick={() => onLaunchDailyBatch(selectedScope)}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 text-sm font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-9 px-4 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
               >
-                <Play className="w-4 h-4" />
+                <Play className="w-3.5 h-3.5" />
                 Run Full Pipeline (1 → 4)
               </button>
             )
@@ -872,81 +881,111 @@ export function DailyConsoleView({
           </button>
         </div>
 
-        {/* Live Search Progress */}
+        {/* Live Search Progress (scoped strictly to the selected scope) */}
         <div className="lg:col-span-2 bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-5">
+          {otherRunningScope && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md border border-[#5A189A]/25 bg-[#F7F2FC] text-xs text-[#431074]">
+              <span>
+                A pipeline run is currently active on{' '}
+                <strong>{otherRunningScope.name}</strong>.
+              </span>
+              <button
+                type="button"
+                onClick={() => onSelectActiveScope(otherRunningScope.scopeId)}
+                className="font-semibold text-[#5A189A] hover:underline whitespace-nowrap"
+              >
+                Switch to running scope
+              </button>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-[#1A1A1A]">
-                {friendlyPhaseLabel(progress?.phaseLabel)}
+                {friendlyPhaseLabel(activeScopeProgress?.phaseLabel)}
               </h2>
               <p className="text-xs text-[#5C6470]">
-                {progress
-                  ? `${progress.processedCandidates} of ${progress.totalCandidates} leads processed (${pct}%)`
+                {activeScopeProgress
+                  ? `${activeScopeProgress.processedCandidates} of ${activeScopeProgress.totalCandidates} leads processed (${pct}%)`
                   : selectedScope
                     ? `Target: ${selectedScope.name} · ${selectedSourcesCount} built-in sources · Up to ${targetBatchSize} fresh leads · ${applicableMcps.length} applicable MCP connector(s)`
                     : 'Choose a target scope above to begin.'}
               </p>
             </div>
-            {progress && (
+            {activeScopeProgress && (
               <span
                 className={`text-xs font-semibold ${
-                  progress.running ? 'text-[#5A189A]' : 'text-[#16A34A]'
+                  activeScopeProgress.running
+                    ? 'text-[#5A189A]'
+                    : activeScopeProgress.phaseLabel === 'Failed'
+                      ? 'text-[#DC2626]'
+                      : activeScopeProgress.phaseLabel === 'Stopped by Operator'
+                        ? 'text-[#D97706]'
+                        : 'text-[#16A34A]'
                 }`}
               >
-                {progress.running ? 'Working...' : 'Completed'}
+                {activeScopeProgress.running
+                  ? 'Working...'
+                  : activeScopeProgress.phaseLabel === 'Failed'
+                    ? 'Failed'
+                    : activeScopeProgress.phaseLabel === 'Stopped by Operator'
+                      ? 'Stopped'
+                      : 'Completed'}
               </span>
             )}
           </div>
 
-          {progress && (
+          {activeScopeProgress && (
             <>
               <div className="w-full h-2 bg-[#F0F1F4] rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#5A189A] transition-all duration-300"
-                  style={{ width: `${Math.min(100, Math.max(progress.running ? 8 : 0, pct))}%` }}
+                  style={{
+                    width: `${Math.min(100, Math.max(activeScopeProgress.running ? 8 : 0, pct))}%`,
+                  }}
                 />
               </div>
 
               <div className="grid grid-cols-3 sm:grid-cols-7 gap-2 text-center py-3 border-y border-[#F0F1F4]">
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums">
-                    {progress.discoveredCount}
+                    {activeScopeProgress.discoveredCount}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">Stage 1 / Up</div>
                 </div>
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums text-[#1D4ED8]">
-                    {progress.crawledCount}
+                    {activeScopeProgress.crawledCount}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">Crawled</div>
                 </div>
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums text-[#16A34A]">
-                    {progress.tier1Count + progress.tier2Count}
+                    {activeScopeProgress.tier1Count + activeScopeProgress.tier2Count}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">Qualified</div>
                 </div>
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums text-[#D97706]">
-                    {progress.tier3Count}
+                    {activeScopeProgress.tier3Count}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">Review</div>
                 </div>
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums text-[#5A189A]">
-                    {progress.enrichedCount}
+                    {activeScopeProgress.enrichedCount}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">Enriched</div>
                 </div>
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums text-[#0F766E]">
-                    {progress.mcpSyncedCount}
+                    {activeScopeProgress.mcpSyncedCount}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">MCP Syncs</div>
                 </div>
                 <div>
                   <div className="text-lg font-bold font-mono tabular-nums text-[#DC2626]">
-                    {progress.failedCount}
+                    {activeScopeProgress.failedCount}
                   </div>
                   <div className="text-[11px] text-[#5C6470]">Failed</div>
                 </div>
@@ -956,8 +995,8 @@ export function DailyConsoleView({
 
           {/* Live Activity Feed */}
           <div className="border border-[#E5E7EB] rounded-md bg-[#F9FAFB] max-h-96 overflow-y-auto divide-y divide-[#EFEFEF]">
-            {progress && progress.logs.length > 0 ? (
-              progress.logs.map((log) => (
+            {activeScopeProgress && activeScopeProgress.logs.length > 0 ? (
+              activeScopeProgress.logs.map((log) => (
                 <div key={log.id} className="px-3 py-2 text-xs flex items-start gap-2.5">
                   <span className="font-mono text-[#8A929E] shrink-0">{log.timestamp}</span>
                   <span

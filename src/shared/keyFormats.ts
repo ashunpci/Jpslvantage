@@ -150,7 +150,9 @@ export function redactSecret(input: string, extraSecrets: string[] = []): string
     .replace(/\bAQ\.[A-Za-z0-9._-]{8,}\b/g, '[REDACTED_GEMINI_KEY]')
     .replace(/\bAIza[0-9A-Za-z_-]{12,}\b/g, '[REDACTED_GEMINI_KEY]')
     .replace(/\bsk-ant-[A-Za-z0-9._-]{8,}\b/g, '[REDACTED_CLAUDE_KEY]')
-    .replace(/\bsk-or-[A-Za-z0-9._-]{8,}\b/g, '[REDACTED_OPENROUTER_KEY]');
+    .replace(/\bsk-or-[A-Za-z0-9._-]{8,}\b/g, '[REDACTED_OPENROUTER_KEY]')
+    .replace(/\bsk-[A-Za-z0-9._-]{16,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{16,}\b/gi, 'Bearer [REDACTED_TOKEN]');
   return out;
 }
 
@@ -198,3 +200,50 @@ export function getMaskedKeyBadge(provider: FallbackProvider): {
     label: `Configured (${detected.label})`,
   };
 }
+
+export const PRIMARY_KEY_STORAGE_KEY = 'harvest_primary_gemini_key';
+export const DEFAULT_PRIMARY_GEMINI_KEY = '';
+
+export function getStoredPrimaryApiKey(): string {
+  if (typeof window === 'undefined') return DEFAULT_PRIMARY_GEMINI_KEY;
+  const stored = window.localStorage.getItem(PRIMARY_KEY_STORAGE_KEY) || '';
+  if (stored.trim()) {
+    return normalizePersonalApiKey(stored);
+  }
+  return DEFAULT_PRIMARY_GEMINI_KEY;
+}
+
+export function saveStoredPrimaryApiKey(rawKey: string): string {
+  const normalized = normalizePersonalApiKey(rawKey);
+  if (typeof window !== 'undefined') {
+    if (normalized) {
+      window.localStorage.setItem(PRIMARY_KEY_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(PRIMARY_KEY_STORAGE_KEY);
+    }
+  }
+  return normalized || DEFAULT_PRIMARY_GEMINI_KEY;
+}
+
+export function clearStoredPrimaryApiKey(): void {
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem(PRIMARY_KEY_STORAGE_KEY);
+  }
+}
+
+export function getMaskedPrimaryKeyBadge(): {
+  isCustom: boolean;
+  label: string;
+} {
+  if (typeof window === 'undefined') return { isCustom: false, label: 'Default System Key Active' };
+  const stored = window.localStorage.getItem(PRIMARY_KEY_STORAGE_KEY) || '';
+  if (!stored.trim()) {
+    return { isCustom: false, label: 'Default System Key Active (Server Environment)' };
+  }
+  const detected = detectKeyFormat(stored);
+  return {
+    isCustom: true,
+    label: `Custom Primary Key Active (${detected.label})`,
+  };
+}
+

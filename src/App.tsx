@@ -18,6 +18,7 @@ import {
   PlusCircle,
   RefreshCw,
   Scale,
+  ScrollText,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -45,9 +46,11 @@ import {
 import { ScopeDetailView } from './components/ScopeDetailView.tsx';
 import { ScopesView } from './components/ScopesView.tsx';
 import { SourceCatalogView } from './components/SourceCatalogView.tsx';
+import { TechLogsView } from './components/TechLogsView.tsx';
 import { useUrlFilters } from './hooks/useUrlFilters.ts';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from './lib/firebase.ts';
 import {
+  APP_VERSION,
   applyActiveUserTypeOverride,
   applyMcpExecutionToLead,
   BOOTSTRAP_ADMIN_EMAILS,
@@ -71,13 +74,14 @@ import {
   saveCustomSource,
   saveGateRule,
   saveMcpConnector,
+  syncWorkspaceDatabases,
   toDateSafe,
   updateAccessGrant,
   updateDailyConfig,
   updateHarvestScope,
   updateLeadLifecycle,
 } from './lib/firestoreStore.ts';
-import { getMcpConnectorToken } from './lib/mcpSecrets.ts';
+import { getMcpConnectorToken, setMcpConnectorToken } from './lib/mcpSecrets.ts';
 import {
   enrichPendingLeadsBatch,
   enrichSingleLeadDirect,
@@ -86,7 +90,13 @@ import {
 } from './lib/pipelineRunner.ts';
 import { apiDownloadProductDoc, apiDownloadXlsx, apiFetchJson } from './lib/safeJson.ts';
 import { BUILTIN_DISCOVERY_SOURCES } from './shared/catalog.ts';
+import { buildCompanyContactRows } from './shared/companyContacts.ts';
 import { getApplicableMcpConnectorsForScope } from './shared/mcpApplicability.ts';
+import {
+  allocateUniqueRuleCode,
+  findMatchingRuleForUpdate,
+  normalizeSourceUrlKey,
+} from './shared/scopeQuality.ts';
 import type {
   AccessGrantRecord,
   AiHealthStatus,
@@ -95,6 +105,7 @@ import type {
   AssistantTabId,
   CustomSourceRecord,
   DailyConfigRecord,
+  DatabaseSyncReport,
   DiscoveredCandidate,
   GateRuleCategory,
   GateRuleRecord,
@@ -118,6 +129,7 @@ interface NavItemConfig {
   tab: NavTab;
   label: string;
   icon: typeof Home;
+  matchTabs?: NavTab[];
   requiresAdmin?: boolean;
   requiresScopeAdmin?: boolean;
   requiresCreateScope?: boolean;
@@ -129,35 +141,63 @@ const NAV_GROUPS: Array<{
   items: NavItemConfig[];
 }> = [
   {
-    title: 'Lead Generation',
+    title: 'Workspace',
     items: [
       { tab: 'home', label: 'Home', icon: Home },
-      { tab: 'console', label: 'Find Leads', icon: Terminal, requiresRun: true },
-      { tab: 'leads', label: 'All Leads', icon: Database },
-      { tab: 'contacts', label: 'Contacts & Export', icon: FileSpreadsheet },
+      { tab: 'console', label: 'Run Pipeline', icon: Terminal, requiresRun: true },
+      {
+        tab: 'leads',
+        label: 'Leads & Contacts',
+        icon: Database,
+        matchTabs: ['leads', 'gate-exceptions', 'contacts'],
+      },
+      { tab: 'audit-trail', label: 'Audit Trail', icon: Activity },
     ],
   },
   {
-    title: 'Campaign Setup',
+    title: 'Scope Setup',
     items: [
-      { tab: 'scopes', label: 'Target Scopes', icon: Layers },
-      { tab: 'create-scope', label: 'Create Scope', icon: PlusCircle, requiresCreateScope: true },
-      { tab: 'scope-detail', label: 'Scope Overview', icon: FolderKanban },
-      { tab: 'sources', label: 'Lead Sources', icon: PlayCircle },
-      { tab: 'mcp-connectors', label: 'MCP Connectors', icon: Plug },
+      {
+        tab: 'scopes',
+        label: 'Scopes',
+        icon: Layers,
+        matchTabs: ['scopes', 'scope-detail', 'create-scope'],
+      },
+      {
+        tab: 'sources',
+        label: 'Sources & Rules',
+        icon: PlayCircle,
+        matchTabs: ['sources', 'rules', 'mcp-connectors'],
+      },
     ],
   },
   {
-    title: 'Review & Settings',
+    title: 'Admin',
     items: [
-      { tab: 'gate-exceptions', label: 'Needs Review', icon: AlertTriangle },
-      { tab: 'audit-trail', label: 'Run History', icon: Activity },
-      { tab: 'rules', label: 'Qualification Rules', icon: Scale, requiresScopeAdmin: true },
       { tab: 'ai-settings', label: 'AI Settings', icon: Sliders, requiresAdmin: true },
       { tab: 'admin-access', label: 'Team Access', icon: ShieldCheck, requiresAdmin: true },
+      { tab: 'tech-logs', label: 'Technical Logs & Audit', icon: ScrollText, requiresAdmin: true },
     ],
   },
 ];
+
+const TAB_DISPLAY_LABELS: Record<NavTab, { parent?: string; label: string }> = {
+  home: { label: 'Home' },
+  console: { label: 'Run Pipeline' },
+  leads: { parent: 'Leads & Contacts', label: 'All Leads' },
+  'gate-exceptions': { parent: 'Leads & Contacts', label: 'Needs Review' },
+  contacts: { parent: 'Leads & Contacts', label: 'Contacts & Export' },
+  'audit-trail': { label: 'Audit Trail' },
+  scopes: { parent: 'Scopes', label: 'All Scopes' },
+  'scope-detail': { parent: 'Scopes', label: 'Active Scope' },
+  'create-scope': { parent: 'Scopes', label: 'New Scope' },
+  sources: { parent: 'Sources & Rules', label: 'Lead Sources' },
+  rules: { parent: 'Sources & Rules', label: 'Qualification Rules' },
+  'mcp-connectors': { parent: 'Sources & Rules', label: 'MCP Connectors' },
+  'ai-settings': { parent: 'Admin', label: 'AI Settings' },
+  'admin-access': { parent: 'Admin', label: 'Team Access' },
+  'tech-logs': { parent: 'Admin', label: 'Technical Logs & Audit' },
+};
 
 function PortalShell() {
   const [user, setUser] = useState<User | null>(null);
@@ -179,9 +219,19 @@ function PortalShell() {
   const [customSources, setCustomSources] = useState<CustomSourceRecord[]>([]);
   const [mcpConnectors, setMcpConnectors] = useState<McpConnectorRecord[]>([]);
   const [leads, setLeads] = useState<LeadMasterRecord[]>([]);
-  const [runs, setRuns] = useState<PipelineRunRecord[]>([]);
+  const [workspaceRuns, setWorkspaceRuns] = useState<PipelineRunRecord[]>([]);
+  const [activeScopeRuns, setActiveScopeRuns] = useState<PipelineRunRecord[]>([]);
   const [contacts, setContacts] = useState<LeadContactRecord[]>([]);
   const [accessGrants, setAccessGrants] = useState<AccessGrantRecord[]>([]);
+
+  const runs = useMemo(() => {
+    const merged = new Map<string, PipelineRunRecord>();
+    for (const r of workspaceRuns) merged.set(r.runId, r);
+    for (const r of activeScopeRuns) merged.set(r.runId, r);
+    return Array.from(merged.values()).sort(
+      (a, b) => (toDateSafe(b.createdAt)?.getTime() || 0) - (toDateSafe(a.createdAt)?.getTime() || 0),
+    );
+  }, [workspaceRuns, activeScopeRuns]);
 
   const [myGrant, setMyGrant] = useState<AccessGrantRecord | null>(null);
   const [grantLoaded, setGrantLoaded] = useState(false);
@@ -215,6 +265,8 @@ function PortalShell() {
   const [liveProgress, setLiveProgress] = useState<LivePipelineProgress | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [downloadingProductDoc, setDownloadingProductDoc] = useState(false);
+  const [syncingDatabases, setSyncingDatabases] = useState(false);
+  const [lastSyncReport, setLastSyncReport] = useState<DatabaseSyncReport | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -273,7 +325,8 @@ function PortalShell() {
         setGrantLoaded(false);
         setScopes([]);
         setLeads([]);
-        setRuns([]);
+        setWorkspaceRuns([]);
+        setActiveScopeRuns([]);
         setRules([]);
         setCustomSources([]);
         setMcpConnectors([]);
@@ -328,8 +381,10 @@ function PortalShell() {
     if (storageKey) {
       try {
         const raw = window.localStorage.getItem(storageKey);
-        if (raw === 'super_admin' || raw === 'tech' || raw === 'business') {
+        if (raw === 'super_admin' || raw === 'business') {
           stored = raw;
+        } else if (raw === 'tech') {
+          stored = 'business';
         }
       } catch {
         // ignore storage restrictions
@@ -379,7 +434,8 @@ function PortalShell() {
     if (!basePermissions.hasAccess) {
       setScopes([]);
       setLeads([]);
-      setRuns([]);
+      setWorkspaceRuns([]);
+      setActiveScopeRuns([]);
       setRules([]);
       setCustomSources([]);
       setMcpConnectors([]);
@@ -496,7 +552,7 @@ function PortalShell() {
         // 2. Shared Harvest Scopes
         subscribeScopedCollection<HarvestScopeRecord>({
           collectionName: 'harvestScopes',
-          maxDocs: 50,
+          maxDocs: unrestrictedScopes ? 200 : 50,
           sortFn: (a, b) =>
             (toDateSafe(b.createdAt)?.getTime() || 0) -
             (toDateSafe(a.createdAt)?.getTime() || 0),
@@ -506,21 +562,21 @@ function PortalShell() {
         // 3. Shared Gate Rules
         subscribeScopedCollection<GateRuleRecord>({
           collectionName: 'gateRules',
-          maxDocs: 400,
+          maxDocs: unrestrictedScopes ? 1200 : 400,
           onData: setRules,
         });
 
         // 4. Shared Custom Sources
         subscribeScopedCollection<CustomSourceRecord>({
           collectionName: 'customSources',
-          maxDocs: 150,
+          maxDocs: unrestrictedScopes ? 400 : 150,
           onData: setCustomSources,
         });
 
         // 4b. Shared MCP Connectors (workspace-wide 'ALL' + permitted/owned scopes)
         subscribeScopedCollection<McpConnectorRecord>({
           collectionName: 'mcpConnectors',
-          maxDocs: 150,
+          maxDocs: unrestrictedScopes ? 300 : 150,
           includeAllSentinel: true,
           onData: setMcpConnectors,
         });
@@ -528,7 +584,7 @@ function PortalShell() {
         // 5. Shared Lead Master
         subscribeScopedCollection<LeadMasterRecord>({
           collectionName: 'leads',
-          maxDocs: 1000,
+          maxDocs: unrestrictedScopes ? 5000 : 1000,
           sortFn: (a, b) =>
             (toDateSafe(b.updatedAt)?.getTime() || 0) -
             (toDateSafe(a.updatedAt)?.getTime() || 0),
@@ -538,11 +594,11 @@ function PortalShell() {
         // 6. Shared Pipeline Runs
         subscribeScopedCollection<PipelineRunRecord>({
           collectionName: 'pipelineRuns',
-          maxDocs: 80,
+          maxDocs: unrestrictedScopes ? 200 : 80,
           sortFn: (a, b) =>
             (toDateSafe(b.createdAt)?.getTime() || 0) -
             (toDateSafe(a.createdAt)?.getTime() || 0),
-          onData: setRuns,
+          onData: setWorkspaceRuns,
         });
 
         // 7. Admin Access Grants directory (Admins only)
@@ -619,6 +675,21 @@ function PortalShell() {
     [permissions, ownedScopeIds],
   );
 
+  const canViewScope = useCallback(
+    (scopeId?: string) => {
+      if (!permissions.hasAccess) return false;
+      if (permissions.isAdmin || permissions.allScopes) return true;
+      if (scopeId && ownedScopeIds.has(scopeId)) return true;
+      return Boolean(scopeId && permissions.allowedScopeIds.includes(scopeId));
+    },
+    [permissions, ownedScopeIds],
+  );
+
+  const accessibleScopes = useMemo(
+    () => scopes.filter((s) => canViewScope(s.scopeId)),
+    [scopes, canViewScope],
+  );
+
   const canRunAnyScope = permissions.canRun || ownedScopeIds.size > 0;
   const canAdminAnyScope = permissions.isScopeAdmin || ownedScopeIds.size > 0;
 
@@ -644,6 +715,8 @@ function PortalShell() {
       reprocessCompleted?: boolean;
       importOnly?: boolean;
       useApplicableMcpConnectors?: boolean;
+      overrideRules?: GateRuleRecord[];
+      overrideCustomSources?: CustomSourceRecord[];
     }) => {
       if (!uid) return;
       if (liveProgress?.running) {
@@ -680,9 +753,23 @@ function PortalShell() {
       updateDailyConfig(uid, { activeScopeId: params.scope.scopeId }).catch(() => {});
       navigateTo('console', { scopeId: params.scope.scopeId });
 
-      const activeRulesForScope = rules.filter(
+      const stateRulesForScope = rules.filter(
         (r) => r.scopeId === params.scope.scopeId && r.enabled && !r.isDeleted,
       );
+      const activeRulesForScope =
+        stateRulesForScope.length > 0
+          ? stateRulesForScope
+          : (params.overrideRules || []).filter(
+              (r) => r.scopeId === params.scope.scopeId && r.enabled && !r.isDeleted,
+            );
+
+      const effectiveCustomSources = (() => {
+        if (!params.overrideCustomSources?.length) return customSources;
+        const map = new Map<string, CustomSourceRecord>();
+        for (const s of customSources) map.set(s.sourceId, s);
+        for (const s of params.overrideCustomSources) map.set(s.sourceId, s);
+        return Array.from(map.values());
+      })();
 
       const scopeLeads = leads.filter((l) => l.scopeId === params.scope.scopeId);
       const existingDomains = scopeLeads.map((l) => l.domain).filter(Boolean);
@@ -691,9 +778,10 @@ function PortalShell() {
         await runHarvestPipeline({
           ownerId: uid,
           scope: params.scope,
+          allScopes: accessibleScopes,
           config: effectiveConfig,
           activeRules: activeRulesForScope,
-          customSources,
+          customSources: effectiveCustomSources,
           mcpConnectors,
           triggerMode: params.triggerMode,
           stageMode: params.stageMode,
@@ -725,6 +813,7 @@ function PortalShell() {
       liveProgress?.running,
       canRunForScope,
       permissions.hasAccess,
+      accessibleScopes,
       rules,
       customSources,
       mcpConnectors,
@@ -1016,27 +1105,34 @@ function PortalShell() {
 
       const scopedCustom = customSources.filter((cs) => cs.scopeId === scopeId);
       const removeKeys = new Set(
-        (plan.customSourceUrlsToRemove || []).map((r) =>
-          r.endpointUrl.trim().toLowerCase().replace(/\/+$/, ''),
-        ),
+        (plan.customSourceUrlsToRemove || [])
+          .map((r) => normalizeSourceUrlKey(r.endpointUrl))
+          .filter(Boolean),
       );
+      const removeNames = new Set(
+        (plan.customSourceUrlsToRemove || [])
+          .map((r) => String(r.name || '').trim().toLowerCase())
+          .filter(Boolean),
+      );
+      const removedSourceIds = new Set<string>();
       for (const cs of scopedCustom) {
-        const key = (cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-        if (key && removeKeys.has(key)) {
+        const key = normalizeSourceUrlKey(cs.endpointUrl);
+        const csName = String(cs.name || '').trim().toLowerCase();
+        if ((key && removeKeys.has(key)) || (csName && removeNames.has(csName))) {
           await deleteCustomSource(cs.sourceId);
+          removedSourceIds.add(cs.sourceId);
         }
       }
 
       const existingUrlKeys = new Set(
         scopedCustom
-          .filter(
-            (cs) =>
-              !removeKeys.has((cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '')),
-          )
-          .map((cs) => (cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '')),
+          .filter((cs) => !removedSourceIds.has(cs.sourceId))
+          .map((cs) => normalizeSourceUrlKey(cs.endpointUrl))
+          .filter(Boolean),
       );
+      let addedSourcesCount = 0;
       for (const s of plan.customSourcesToAdd || []) {
-        const key = s.endpointUrl.trim().toLowerCase().replace(/\/+$/, '');
+        const key = normalizeSourceUrlKey(s.endpointUrl);
         if (!key || existingUrlKeys.has(key)) continue;
         existingUrlKeys.add(key);
         await saveCustomSource(uid, {
@@ -1049,17 +1145,22 @@ function PortalShell() {
           jsonWebsiteField: 'website',
           jsonNameField: 'name',
           jsonCityField: 'city',
-          cssLinkSelector: 'a[href^="http"]',
+          cssLinkSelector: '',
           manualListText: '',
         });
+        addedSourcesCount += 1;
       }
 
       const scopedRules = rules.filter((r) => r.scopeId === scopeId && !r.isDeleted);
-      const ruleUpdateByCode = new Map(
-        (plan.rulesToUpdate || []).map((ru) => [ru.code.trim().toUpperCase(), ru]),
-      );
+      const updatesByRuleId = new Map<string, (typeof plan.rulesToUpdate)[number]>();
+      for (const ru of plan.rulesToUpdate || []) {
+        const matched = findMatchingRuleForUpdate(scopedRules, ru);
+        if (matched && !updatesByRuleId.has(matched.ruleId)) {
+          updatesByRuleId.set(matched.ruleId, ru);
+        }
+      }
       for (const existingRule of scopedRules) {
-        const upd = ruleUpdateByCode.get(existingRule.code.trim().toUpperCase());
+        const upd = updatesByRuleId.get(existingRule.ruleId);
         if (!upd) continue;
         await saveGateRule(uid, {
           ...existingRule,
@@ -1071,17 +1172,18 @@ function PortalShell() {
         });
       }
 
-      const existingCodes = new Set(scopedRules.map((r) => r.code.trim().toUpperCase()));
+      const usedCodes = new Set(
+        scopedRules.map((r) => String(r.code || '').trim().toUpperCase()).filter(Boolean),
+      );
       let nextSortOrder =
         scopedRules.reduce((max, r) => Math.max(max, r.sortOrder || 0), 0) + 10;
+      let addedRulesCount = 0;
       for (const nr of plan.rulesToAdd || []) {
-        const codeKey = nr.code.trim().toUpperCase();
-        if (existingCodes.has(codeKey)) continue;
-        existingCodes.add(codeKey);
+        const allocatedCode = allocateUniqueRuleCode(nr.category, nr.code, usedCodes);
         await saveGateRule(uid, {
           scopeId,
           category: nr.category,
-          code: nr.code,
+          code: allocatedCode,
           name: nr.name,
           description: nr.description,
           purposeCode: nr.purposeCode || '',
@@ -1092,9 +1194,20 @@ function PortalShell() {
           isDeleted: false,
         });
         nextSortOrder += 10;
+        addedRulesCount += 1;
       }
 
-      showToast(`Scope "${targetScope.name}" updated from your business remarks.`, 'success');
+      const details: string[] = [];
+      if (addedSourcesCount > 0) details.push(`+${addedSourcesCount} source(s)`);
+      if (removedSourceIds.size > 0) details.push(`-${removedSourceIds.size} broken source(s)`);
+      if (addedRulesCount > 0) details.push(`+${addedRulesCount} rule(s)`);
+      if (updatesByRuleId.size > 0) details.push(`${updatesByRuleId.size} gate(s) updated`);
+      showToast(
+        details.length > 0
+          ? `Scope "${targetScope.name}" updated (${details.join(', ')}).`
+          : `Scope "${targetScope.name}" updated from your business remarks.`,
+        'success',
+      );
     },
     [uid, canAdminForScope, scopes, customSources, rules, showToast],
   );
@@ -1162,13 +1275,67 @@ function PortalShell() {
 
   const activeScope = useMemo(
     () =>
-      scopes.find((s) => s.scopeId === filters.scopeId) ||
-      scopes.find((s) => s.scopeId === config?.activeScopeId) ||
-      scopes[0] ||
+      accessibleScopes.find((s) => s.scopeId === filters.scopeId) ||
+      accessibleScopes.find((s) => s.scopeId === config?.activeScopeId) ||
+      accessibleScopes[0] ||
       null,
-    [scopes, filters.scopeId, config?.activeScopeId],
+    [accessibleScopes, filters.scopeId, config?.activeScopeId],
   );
   const activeScopeId = activeScope?.scopeId || '';
+
+  // Dedicated real-time stream for the active scope's pipeline runs so switching to any scope
+  // always loads its full run history (never truncated by the global 80-run workspace cap).
+  useEffect(() => {
+    if (!authReady || !uid || !basePermissions.hasAccess || !activeScopeId) {
+      setActiveScopeRuns([]);
+      return;
+    }
+
+    const scopeInAssigned =
+      basePermissions.allScopes ||
+      basePermissions.isAdmin ||
+      basePermissions.allowedScopeIds.includes(activeScopeId);
+
+    const activeScopeRunQuery = scopeInAssigned
+      ? query(
+          collection(db, 'pipelineRuns'),
+          where('scopeId', '==', activeScopeId),
+          limit(60),
+        )
+      : query(
+          collection(db, 'pipelineRuns'),
+          where('scopeId', '==', activeScopeId),
+          where('ownerId', '==', uid),
+          limit(60),
+        );
+
+    const unsub = onSnapshot(
+      activeScopeRunQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as PipelineRunRecord)
+          .sort(
+            (a, b) =>
+              (toDateSafe(b.createdAt)?.getTime() || 0) -
+              (toDateSafe(a.createdAt)?.getTime() || 0),
+          );
+        setActiveScopeRuns(list);
+      },
+      (err) => {
+        console.warn('Active scope pipelineRuns subscription warning:', err);
+      },
+    );
+
+    return () => unsub();
+  }, [
+    authReady,
+    uid,
+    basePermissions.hasAccess,
+    basePermissions.allScopes,
+    basePermissions.isAdmin,
+    allowedScopeIdsKey,
+    activeScopeId,
+  ]);
 
   // Keep URL scopeId synced to a valid active scope once scopes load, and close drawer if lead belongs to another scope
   useEffect(() => {
@@ -1202,13 +1369,17 @@ function PortalShell() {
 
   const handleUpdateFilters = useCallback(
     (patch: Partial<UrlFilterState>, options?: { replace?: boolean; clearOthers?: boolean }) => {
+      const normalizedPatch: Partial<UrlFilterState> = { ...patch };
       if (patch.scopeId && patch.scopeId !== activeScopeId) {
         if (uid) {
           updateDailyConfig(uid, { activeScopeId: patch.scopeId }).catch(() => {});
         }
         setSelectedLeadId(null);
+        // Always reset runId and icp when switching scopes so previous scope's run never leaks
+        if (patch.runId === undefined) normalizedPatch.runId = '';
+        if (patch.icp === undefined) normalizedPatch.icp = '';
       }
-      updateFilters(patch, options);
+      updateFilters(normalizedPatch, options);
     },
     [activeScopeId, uid, updateFilters],
   );
@@ -1229,34 +1400,88 @@ function PortalShell() {
 
   const handleSwitchActiveUserType = useCallback(
     (nextType: UserType) => {
-      if (!basePermissions.availableUserTypes.includes(nextType)) {
-        showToast('You do not have access to switch to that role.', 'error');
+      const normalizedType: UserType = nextType === 'super_admin' ? 'super_admin' : 'business';
+      if (!basePermissions.availableUserTypes.includes(normalizedType)) {
+        showToast('You do not have access to switch to that view.', 'error');
         return;
       }
-      setActiveUserType(nextType);
+      setActiveUserType(normalizedType);
       if (userEmailLower) {
         try {
-          window.localStorage.setItem(`jv_active_user_type:${userEmailLower}`, nextType);
+          window.localStorage.setItem(`jv_active_user_type:${userEmailLower}`, normalizedType);
         } catch {
           // ignore storage restrictions
         }
       }
       if (
-        nextType !== 'super_admin' &&
-        (filters.tab === 'admin-access' || filters.tab === 'ai-settings')
+        normalizedType !== 'super_admin' &&
+        (filters.tab === 'admin-access' || filters.tab === 'ai-settings' || filters.tab === 'tech-logs')
       ) {
         handleNavigate('home');
       }
       const modeName =
-        nextType === 'super_admin'
-          ? 'Super Admin (Full Control)'
-          : nextType === 'tech'
-            ? 'Tech User (Code + Scope Mode)'
-            : 'Business User (Live App + Own Scopes)';
-      showToast(`Now working as ${modeName}.`, 'info');
+        normalizedType === 'super_admin'
+          ? 'Super Admin View (Full Control)'
+          : 'Business View (Assigned & Own Scopes)';
+      showToast(`Switched to ${modeName}.`, 'info');
     },
     [basePermissions.availableUserTypes, userEmailLower, filters.tab, handleNavigate, showToast],
   );
+
+  // Guard admin-only routes immediately when switching away from Super Admin View
+  useEffect(() => {
+    if (
+      !permissions.loading &&
+      permissions.hasAccess &&
+      !permissions.isAdmin &&
+      (filters.tab === 'tech-logs' || filters.tab === 'admin-access' || filters.tab === 'ai-settings')
+    ) {
+      handleNavigate('home');
+    }
+  }, [permissions.loading, permissions.hasAccess, permissions.isAdmin, filters.tab, handleNavigate]);
+
+  const handleSyncDatabases = useCallback(async (): Promise<DatabaseSyncReport | null> => {
+    if (syncingDatabases || !permissions.hasAccess) return null;
+    setSyncingDatabases(true);
+    try {
+      const report = await syncWorkspaceDatabases({
+        isAdmin: permissions.isAdmin,
+        visibleLeads: leads,
+        actorEmail: user?.email || '',
+      });
+      setLastSyncReport(report);
+      await refreshContacts();
+      showToast(
+        `Synchronized all databases (${report.scopesCount} scopes, ${report.leadsCount} leads, ${report.contactsCount} contacts${
+          report.repairedLeadsCount > 0 ? `, ${report.repairedLeadsCount} repaired` : ''
+        }) in ${report.durationMs}ms.`,
+        'success',
+      );
+      return report;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Database synchronization failed.', 'error');
+      return null;
+    } finally {
+      setSyncingDatabases(false);
+    }
+  }, [syncingDatabases, permissions.hasAccess, permissions.isAdmin, leads, user?.email, refreshContacts, showToast]);
+
+  const handleDownloadAllScopesXlsx = useCallback(async () => {
+    if (!permissions.isAdmin || !permissions.canDownload) {
+      showToast('Super Admin download rights are required to export across all scopes.', 'error');
+      return;
+    }
+    if (leads.length === 0) {
+      showToast('No leads found across scopes to export yet.', 'info');
+      return;
+    }
+    try {
+      await apiDownloadXlsx({ leads, contacts, scopes });
+      showToast(`Downloaded ${leads.length} lead(s) across ${scopes.length} scope(s) to Excel.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Cross-scope Excel export failed.', 'error');
+    }
+  }, [permissions.isAdmin, permissions.canDownload, leads, contacts, scopes, showToast]);
 
   const assistantContext = useMemo<AssistantScopeContext>(() => {
     const scopeLeads = activeScopeId ? leads.filter((l) => l.scopeId === activeScopeId) : [];
@@ -1313,6 +1538,7 @@ function PortalShell() {
             enableSearchGrounding: activeScope.enableSearchGrounding,
             dailyEmailTarget: activeScope.dailyEmailTarget,
             targetAudiences: activeScope.targetAudiences || [],
+            competitors: activeScope.competitors || [],
             enabledSources: activeScope.enabledSources || [],
             evaluatorPromptContext: activeScope.evaluatorPromptContext || '',
           }
@@ -1356,12 +1582,7 @@ function PortalShell() {
               email: g.email,
               displayName: g.displayName,
               role: g.role,
-              userType:
-                g.role === 'admin' && g.allScopes
-                  ? 'super_admin'
-                  : g.userType === 'tech'
-                    ? 'tech'
-                    : 'business',
+              userType: g.role === 'admin' && g.allScopes ? 'super_admin' : 'business',
               allowedUserTypes: g.allowedUserTypes,
               isActive: g.isActive,
               allScopes: g.role === 'admin' && g.allScopes,
@@ -1401,8 +1622,8 @@ function PortalShell() {
 
       if (action.type === 'navigate') {
         const tab = String(p.tab || 'home') as NavTab;
-        if ((tab === 'admin-access' || tab === 'ai-settings') && !permissions.isAdmin) {
-          return { ok: false, message: 'Global Admin rights are required to open this view.' };
+        if ((tab === 'admin-access' || tab === 'ai-settings' || tab === 'tech-logs') && !permissions.isAdmin) {
+          return { ok: false, message: 'Super Admin rights are required to open this view.' };
         }
         const f =
           p.filters && typeof p.filters === 'object'
@@ -1590,7 +1811,7 @@ function PortalShell() {
         }
         const leadIds = new Set(scopeLeads.map((l) => l.leadId));
         const scopeContacts = contacts.filter((c) => leadIds.has(c.leadId));
-        await apiDownloadXlsx({ leads: scopeLeads, contacts: scopeContacts });
+        await apiDownloadXlsx({ leads: scopeLeads, contacts: scopeContacts, scopes });
         showToast(`Downloaded ${scopeLeads.length} lead(s) to Excel.`, 'success');
         return {
           ok: true,
@@ -1606,19 +1827,19 @@ function PortalShell() {
         if (!isValidEmailAddress(email)) {
           return { ok: false, message: `Invalid email address: ${email}` };
         }
+        const isFullRight =
+          p.role === 'admin' || p.role === 'operator' || p.accessLevel === 'full' || Boolean(p.canRun);
         const role =
           p.role === 'admin' || p.role === 'operator' || p.role === 'viewer'
             ? p.role
-            : 'viewer';
+            : isFullRight
+              ? 'operator'
+              : 'viewer';
         const rawUserType = String(p.userType || '').toLowerCase();
-        // Strict RBAC invariant: only Super Admin may hold allScopes === true
+        // Strict RBAC invariant: only Super Admin may hold allScopes === true; strictly 2 personas
         const allScopes =
           rawUserType === 'super_admin' || (role === 'admin' && Boolean(p.allScopes));
-        const userType: UserType = allScopes
-          ? 'super_admin'
-          : rawUserType === 'tech'
-            ? 'tech'
-            : 'business';
+        const userType: UserType = allScopes ? 'super_admin' : 'business';
         const requestedScopeIds = Array.isArray(p.allowedScopeIds)
           ? p.allowedScopeIds.filter((id): id is string => typeof id === 'string')
           : [];
@@ -1638,7 +1859,7 @@ function PortalShell() {
 
         const requestedAllowedUserTypes = Array.isArray(p.allowedUserTypes)
           ? p.allowedUserTypes.filter(
-              (t): t is UserType => t === 'business' || t === 'tech' || t === 'super_admin',
+              (t): t is UserType => t === 'business' || t === 'super_admin',
             )
           : undefined;
 
@@ -1647,22 +1868,20 @@ function PortalShell() {
           displayName: String(p.displayName || existingGrant?.displayName || ''),
           role: allScopes ? 'admin' : role,
           userType,
-          allowedUserTypes: allScopes ? ['super_admin', 'tech', 'business'] : requestedAllowedUserTypes,
+          allowedUserTypes: allScopes ? ['super_admin', 'business'] : requestedAllowedUserTypes,
           isActive: true,
           allScopes,
           allowedScopeIds: mergedScopeIds,
           canView: p.canView !== undefined ? Boolean(p.canView) : true,
-          canRun: role === 'admin' || allScopes ? true : Boolean(p.canRun),
-          canDownload: role === 'admin' || allScopes ? true : Boolean(p.canDownload),
+          canRun: role === 'admin' || allScopes ? true : isFullRight,
+          canDownload: role === 'admin' || allScopes ? true : isFullRight || Boolean(p.canDownload),
           notes: String(p.notes || existingGrant?.notes || 'Configured via Vantage'),
           grantedByEmail: user.email || 'admin',
           grantedByUid: uid,
         });
         const label = allScopes
-          ? 'Super Admin (All Scopes + All 3 Roles)'
-          : `${userType === 'tech' ? 'Tech User' : 'Business User'} (${
-              role === 'admin' ? 'Scope Admin' : role === 'operator' ? 'Operator' : 'Viewer'
-            }) on ${mergedScopeIds.length} scope(s)`;
+          ? 'Super Admin View (Full Access · All Scopes)'
+          : `Business View (${isFullRight ? 'Full Access' : 'Read-Only Access'}) on ${mergedScopeIds.length} scope(s)`;
         showToast(
           existingGrant
             ? `Superseded rights for ${email} (${label}).`
@@ -1718,11 +1937,9 @@ function PortalShell() {
         if (!permissions.canEditCode) {
           return {
             ok: false,
-            message:
-              basePermissions.availableUserTypes.includes('tech') ||
-              basePermissions.availableUserTypes.includes('super_admin')
-                ? 'Currently working in Business User mode. Switch to Tech User or Super Admin mode to inspect code.'
-                : 'Code inspection is available only for Tech Users and Super Admins.',
+            message: basePermissions.availableUserTypes.includes('super_admin')
+              ? 'Currently in Business View. Switch to Super Admin View to inspect code.'
+              : 'Code inspection is available only in Super Admin View.',
           };
         }
         const filePath = String(p.filePath || '');
@@ -1753,11 +1970,9 @@ function PortalShell() {
         if (!permissions.canEditCode) {
           return {
             ok: false,
-            message:
-              basePermissions.availableUserTypes.includes('tech') ||
-              basePermissions.availableUserTypes.includes('super_admin')
-                ? 'Currently working in Business User mode. Switch to Tech User or Super Admin mode to edit code.'
-                : 'Code changes are available only for Tech Users and Super Admins.',
+            message: basePermissions.availableUserTypes.includes('super_admin')
+              ? 'Currently in Business View. Switch to Super Admin View to edit code.'
+              : 'Code changes are available only in Super Admin View.',
           };
         }
         const filePath = String(p.filePath || '');
@@ -1814,6 +2029,25 @@ function PortalShell() {
       showToast,
     ],
   );
+
+  const activeScopeLeads = activeScopeId
+    ? leads.filter((l) => l.scopeId === activeScopeId)
+    : leads;
+  const activeScopeLeadsCount = activeScopeLeads.length;
+  const activeScopeReviewCount = activeScopeLeads.filter(
+    (l) => l.qualificationTier === 'TIER_3_REVIEW' || l.qualificationTier === 'TIER_4_FAIL',
+  ).length;
+  const activeScopeContacts = activeScopeId
+    ? contacts.filter((c) => c.scopeId === activeScopeId)
+    : contacts;
+  const activeScopeContactsCount = buildCompanyContactRows(
+    activeScopeLeads,
+    activeScopeContacts,
+    {
+      includeLeadsWithoutContacts: false,
+      includeLeadsWithDirectChannels: true,
+    },
+  ).length;
 
   const handleSignIn = async () => {
     setAuthError('');
@@ -1974,9 +2208,7 @@ function PortalShell() {
 
   const isPipelineRunning = Boolean(liveProgress?.running);
 
-  const currentTabLabel =
-    NAV_GROUPS.flatMap((g) => g.items).find((i) => i.tab === filters.tab)?.label ||
-    'Home';
+  const currentBreadcrumb = TAB_DISPLAY_LABELS[filters.tab] || { label: 'Home' };
 
   const handleMobileNavigate = (tab: NavTab) => {
     handleNavigate(tab);
@@ -1987,12 +2219,14 @@ function PortalShell() {
     <nav className="p-3 space-y-5">
       {visibleNavGroups.map((group) => (
         <div key={group.title} className="space-y-1">
-          <div className="px-2.5 text-[11px] font-semibold text-[#8A929E]">
+          <div className="px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#8A929E]">
             {group.title}
           </div>
           {group.items.map((item) => {
             const Icon = item.icon;
-            const active = filters.tab === item.tab;
+            const active = item.matchTabs
+              ? item.matchTabs.includes(filters.tab)
+              : filters.tab === item.tab;
             return (
               <button
                 key={item.tab}
@@ -2037,7 +2271,7 @@ function PortalShell() {
                   Jio Vantage
                 </div>
                 <div className="text-[11px] text-[#5C6470] truncate">
-                  Lead Finder &amp; Outreach
+                  Lead Finder &amp; Outreach · v{APP_VERSION}
                 </div>
               </div>
             </button>
@@ -2063,24 +2297,15 @@ function PortalShell() {
           {basePermissions.availableUserTypes.length > 1 && (
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#8A929E]">
-                <span>Working Role</span>
+                <span>Workspace View</span>
                 {permissions.userType !== basePermissions.baseUserType && (
                   <span className="text-amber-700 normal-case font-medium">Switched</span>
                 )}
               </div>
-              <div
-                className={`grid ${
-                  basePermissions.availableUserTypes.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
-                } gap-1 bg-[#F5F6F8] p-0.5 rounded-md border border-[#E5E7EB]`}
-              >
+              <div className="grid grid-cols-2 gap-1 bg-[#F5F6F8] p-0.5 rounded-md border border-[#E5E7EB]">
                 {basePermissions.availableUserTypes.map((roleOpt) => {
                   const active = permissions.userType === roleOpt;
-                  const shortLabel =
-                    roleOpt === 'super_admin'
-                      ? 'Admin'
-                      : roleOpt === 'tech'
-                        ? 'Tech'
-                        : 'Business';
+                  const shortLabel = roleOpt === 'super_admin' ? 'Super Admin' : 'Business';
                   return (
                     <button
                       key={roleOpt}
@@ -2090,9 +2315,7 @@ function PortalShell() {
                         active
                           ? roleOpt === 'super_admin'
                             ? 'bg-[#5A189A] text-white'
-                            : roleOpt === 'tech'
-                              ? 'bg-indigo-600 text-white'
-                              : 'bg-slate-800 text-white'
+                            : 'bg-slate-800 text-white'
                           : 'text-[#5C6470] hover:text-[#1A1A1A] hover:bg-white'
                       }`}
                     >
@@ -2184,23 +2407,12 @@ function PortalShell() {
               {basePermissions.availableUserTypes.length > 1 && (
                 <div className="space-y-1.5">
                   <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8A929E]">
-                    Switch Working Role
+                    Switch Workspace View
                   </div>
-                  <div
-                    className={`grid ${
-                      basePermissions.availableUserTypes.length === 2
-                        ? 'grid-cols-2'
-                        : 'grid-cols-3'
-                    } gap-1 bg-[#F5F6F8] p-1 rounded-md border border-[#E5E7EB]`}
-                  >
+                  <div className="grid grid-cols-2 gap-1 bg-[#F5F6F8] p-1 rounded-md border border-[#E5E7EB]">
                     {basePermissions.availableUserTypes.map((roleOpt) => {
                       const active = permissions.userType === roleOpt;
-                      const shortLabel =
-                        roleOpt === 'super_admin'
-                          ? 'Admin'
-                          : roleOpt === 'tech'
-                            ? 'Tech'
-                            : 'Business';
+                      const shortLabel = roleOpt === 'super_admin' ? 'Super Admin' : 'Business';
                       return (
                         <button
                           key={roleOpt}
@@ -2210,9 +2422,7 @@ function PortalShell() {
                             active
                               ? roleOpt === 'super_admin'
                                 ? 'bg-[#5A189A] text-white'
-                                : roleOpt === 'tech'
-                                  ? 'bg-indigo-600 text-white'
-                                  : 'bg-slate-800 text-white'
+                                : 'bg-slate-800 text-white'
                               : 'text-[#5C6470] hover:text-[#1A1A1A] hover:bg-white'
                           }`}
                         >
@@ -2250,13 +2460,13 @@ function PortalShell() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Compact Top Bar: Jio Vantage brand on left, interactive Scope Selector + contextual action on right */}
-        <header className="bg-white/95 backdrop-blur-md border-b border-[#E5E7EB] px-3 sm:px-5 lg:px-6 h-14 lg:h-auto lg:py-3.5 flex items-center justify-between gap-2.5 lg:gap-6 sticky top-0 z-20">
-          <div className="flex items-center gap-2 min-w-0">
+        <header className="bg-white/95 backdrop-blur-md border-b border-[#E5E7EB] px-3 sm:px-5 lg:px-6 h-14 flex items-center justify-between gap-2.5 lg:gap-4 sticky top-0 z-20">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden min-h-[44px] min-w-[44px] -ml-1.5 flex items-center justify-center text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] shrink-0"
+              className="lg:hidden min-h-[40px] min-w-[40px] -ml-1.5 flex items-center justify-center text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -2276,40 +2486,40 @@ function PortalShell() {
               </span>
             </button>
 
-            <div className="hidden lg:block text-sm text-[#5C6470] whitespace-nowrap truncate">
-              <span>Jio Vantage</span>
-              <span className="mx-2 text-[#D1D5DB]">/</span>
-              <span className="font-semibold text-[#1A1A1A]">{currentTabLabel}</span>
+            <div className="hidden lg:flex items-center min-w-0 text-sm text-[#5C6470] whitespace-nowrap truncate">
+              <span className="shrink-0">Jio Vantage</span>
+              {currentBreadcrumb.parent && (
+                <>
+                  <span className="mx-2 text-[#D1D5DB] shrink-0">/</span>
+                  <span className="truncate">{currentBreadcrumb.parent}</span>
+                </>
+              )}
+              <span className="mx-2 text-[#D1D5DB] shrink-0">/</span>
+              <span className="font-semibold text-[#1A1A1A] truncate">{currentBreadcrumb.label}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 min-w-0 shrink">
-            {/* Active Working Role Switcher (visible whenever user has 2+ permitted roles) */}
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Active Working Persona View Switcher (Super Admin View <-> Business View) */}
             {basePermissions.availableUserTypes.length > 1 && (
               <div className="hidden sm:flex items-center gap-1.5 shrink-0">
                 <span className="hidden xl:inline text-[11px] font-medium text-[#5C6470] whitespace-nowrap">
-                  Role:
+                  View:
                 </span>
                 <div className="relative">
                   <select
-                    aria-label="Switch working role"
+                    aria-label="Switch workspace view"
                     value={permissions.userType}
                     onChange={(e) => handleSwitchActiveUserType(e.target.value as UserType)}
-                    className={`appearance-none pl-2.5 pr-7 py-2 lg:py-1.5 text-xs font-semibold border rounded-md focus:outline-none transition-colors cursor-pointer ${
+                    className={`appearance-none h-9 sm:h-8 pl-2.5 pr-7 text-xs font-semibold border rounded-md max-w-[145px] sm:max-w-[165px] focus:outline-none transition-colors cursor-pointer ${
                       permissions.userType === 'super_admin'
                         ? 'bg-[#5A189A]/[0.08] border-[#5A189A]/30 text-[#5A189A] focus:border-[#5A189A]'
-                        : permissions.userType === 'tech'
-                          ? 'bg-indigo-50 border-indigo-200 text-indigo-800 focus:border-indigo-500'
-                          : 'bg-slate-100 border-slate-300 text-slate-800 focus:border-slate-500'
+                        : 'bg-slate-100 border-slate-300 text-slate-800 focus:border-slate-500'
                     }`}
                   >
                     {basePermissions.availableUserTypes.map((roleOpt) => (
                       <option key={roleOpt} value={roleOpt}>
-                        {roleOpt === 'super_admin'
-                          ? 'Super Admin'
-                          : roleOpt === 'tech'
-                            ? 'Tech User'
-                            : 'Business User'}
+                        {roleOpt === 'super_admin' ? 'Super Admin View' : 'Business View'}
                       </option>
                     ))}
                   </select>
@@ -2317,9 +2527,7 @@ function PortalShell() {
                     className={`w-3.5 h-3.5 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 ${
                       permissions.userType === 'super_admin'
                         ? 'text-[#5A189A]'
-                        : permissions.userType === 'tech'
-                          ? 'text-indigo-700'
-                          : 'text-slate-600'
+                        : 'text-slate-600'
                     }`}
                   />
                 </div>
@@ -2327,12 +2535,12 @@ function PortalShell() {
             )}
 
             {/* Interactive Active Scope Selector Button */}
-            {scopes.length > 0 && (
+            {accessibleScopes.length > 0 && (
               <div className="flex items-center gap-1.5 min-w-0">
-                <span className="hidden md:inline text-[11px] font-medium text-[#5C6470] whitespace-nowrap">
+                <span className="hidden xl:inline text-[11px] font-medium text-[#5C6470] whitespace-nowrap">
                   Scope:
                 </span>
-                <div className="relative min-w-0 max-w-[165px] sm:max-w-[240px]">
+                <div className="relative min-w-0 max-w-[135px] sm:max-w-[185px] xl:max-w-[230px]">
                   <select
                     aria-label="Select active scope"
                     value={activeScope?.scopeId || ''}
@@ -2346,9 +2554,9 @@ function PortalShell() {
                         selectActiveScope(nextId);
                       }
                     }}
-                    className="w-full appearance-none pl-2.5 pr-7 py-2 lg:py-1.5 text-xs font-semibold bg-[#5A189A]/[0.06] hover:bg-[#5A189A]/[0.1] border border-[#5A189A]/25 rounded-md text-[#1A1A1A] truncate focus:outline-none focus:border-[#5A189A] transition-colors cursor-pointer"
+                    className="w-full appearance-none h-9 sm:h-8 pl-2.5 pr-7 text-xs font-semibold bg-[#5A189A]/[0.06] hover:bg-[#5A189A]/[0.1] border border-[#5A189A]/25 rounded-md text-[#1A1A1A] truncate focus:outline-none focus:border-[#5A189A] transition-colors cursor-pointer"
                   >
-                    {scopes.map((s) => (
+                    {accessibleScopes.map((s) => (
                       <option key={s.scopeId} value={s.scopeId}>
                         {s.name}
                       </option>
@@ -2366,7 +2574,7 @@ function PortalShell() {
               <button
                 type="button"
                 onClick={() => handleNavigate('console')}
-                className="px-2.5 sm:px-3.5 py-2 lg:py-1.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center h-9 sm:h-8 px-2.5 sm:px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0 tabular-nums"
               >
                 <span className="sm:hidden">
                   {liveProgress?.processedCandidates}/{liveProgress?.totalCandidates}
@@ -2380,7 +2588,7 @@ function PortalShell() {
                 <button
                   type="button"
                   onClick={() => handleNavigate('console')}
-                  className="hidden sm:inline-flex px-3.5 py-1.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
+                  className="hidden sm:inline-flex items-center justify-center h-8 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
                 >
                   Run
                 </button>
@@ -2391,7 +2599,7 @@ function PortalShell() {
               type="button"
               onClick={() => setAssistantOpen((prev) => !prev)}
               aria-label="Toggle Vantage"
-              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 lg:py-1.5 text-xs font-semibold rounded-md border whitespace-nowrap shrink-0 transition-colors ${
+              className={`inline-flex items-center justify-center gap-1.5 h-9 sm:h-8 px-2.5 sm:px-3 text-xs font-semibold rounded-md border whitespace-nowrap shrink-0 transition-colors ${
                 assistantOpen
                   ? 'bg-[#5A189A] text-white border-[#5A189A]'
                   : 'bg-white text-[#5A189A] border-[#5A189A]/30 hover:bg-[#5A189A]/[0.06]'
@@ -2427,7 +2635,7 @@ function PortalShell() {
 
           {filters.tab === 'home' && (
             <HomeView
-              scopes={scopes}
+              scopes={accessibleScopes}
               activeScope={activeScope}
               leads={leads}
               contacts={contacts}
@@ -2441,29 +2649,161 @@ function PortalShell() {
               isPipelineRunning={isPipelineRunning}
               canRun={canRunForScope(activeScopeId)}
               canRunScope={canRunForScope}
+              canManageScope={canAdminForScope}
+              canDownload={permissions.canDownload}
               canCreateScope={permissions.canCreateScope}
               isAdmin={permissions.isAdmin}
               canManageActiveScope={canAdminForScope(activeScopeId)}
+              roleLabel={permissions.roleLabel}
               onRefreshAiHealth={() => refreshAiHealth(true)}
               onNavigate={handleNavigate}
               onRunScope={(scope) =>
                 executePipeline({ scope, triggerMode: 'daily_batch' })
               }
+              onDownloadXlsx={async (leadsToExport, contactsToExport, scopesSubset) => {
+                if (!permissions.canDownload) {
+                  showToast('Download permission is required to export records.', 'error');
+                  return;
+                }
+                if (leadsToExport.length === 0 && contactsToExport.length === 0) {
+                  showToast('No leads or contacts available to download yet.', 'info');
+                  return;
+                }
+                try {
+                  await apiDownloadXlsx({
+                    leads: leadsToExport,
+                    contacts: contactsToExport,
+                    scopes: scopesSubset.length > 0 ? scopesSubset : accessibleScopes,
+                  });
+                  showToast(
+                    `Downloaded ${leadsToExport.length} lead(s) across ${scopesSubset.length || 1} scope(s) to Excel.`,
+                    'success',
+                  );
+                } catch (err) {
+                  showToast(
+                    err instanceof Error ? err.message : 'Download failed. Please try again.',
+                    'error',
+                  );
+                }
+              }}
               onApplyScopeRemarksPlan={handleApplyScopeRemarksPlan}
             />
+          )}
+
+          {/* Unified Section Sub-Navigation Bars for Merged Sidebar Groups */}
+          {(filters.tab === 'leads' ||
+            filters.tab === 'gate-exceptions' ||
+            filters.tab === 'contacts') && (
+            <div className="mb-4 flex items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg overflow-x-auto no-scrollbar w-full sm:w-fit">
+              {(
+                [
+                  { tab: 'leads' as NavTab, label: 'All Leads', count: activeScopeLeadsCount, icon: Database },
+                  { tab: 'gate-exceptions' as NavTab, label: 'Needs Review', count: activeScopeReviewCount, icon: AlertTriangle },
+                  { tab: 'contacts' as NavTab, label: 'Contacts & Export', count: activeScopeContactsCount, icon: FileSpreadsheet },
+                ] as const
+              ).map((sub) => {
+                const SubIcon = sub.icon;
+                const active = filters.tab === sub.tab;
+                return (
+                  <button
+                    key={sub.tab}
+                    type="button"
+                    onClick={() => handleNavigate(sub.tab)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#5A189A] text-white'
+                        : 'text-[#5C6470] hover:text-[#1A1A1A] hover:bg-[#F5F6F8]'
+                    }`}
+                  >
+                    <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{sub.label}</span>
+                    <span className="font-mono tabular-nums opacity-80">({sub.count})</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {(filters.tab === 'scopes' ||
+            filters.tab === 'scope-detail' ||
+            filters.tab === 'create-scope') && (
+            <div className="mb-4 flex items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg overflow-x-auto no-scrollbar w-full sm:w-fit">
+              {(
+                [
+                  { tab: 'scopes' as NavTab, label: 'All Scopes', icon: Layers, visible: true },
+                  { tab: 'scope-detail' as NavTab, label: 'Active Scope', icon: FolderKanban, visible: Boolean(activeScope) },
+                  { tab: 'create-scope' as NavTab, label: 'New Scope', icon: PlusCircle, visible: permissions.canCreateScope },
+                ] as const
+              )
+                .filter((sub) => sub.visible)
+                .map((sub) => {
+                  const SubIcon = sub.icon;
+                  const active = filters.tab === sub.tab;
+                  return (
+                    <button
+                      key={sub.tab}
+                      type="button"
+                      onClick={() => handleNavigate(sub.tab)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-[#5A189A] text-white'
+                          : 'text-[#5C6470] hover:text-[#1A1A1A] hover:bg-[#F5F6F8]'
+                      }`}
+                    >
+                      <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                      <span>{sub.label}</span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+
+          {(filters.tab === 'sources' ||
+            filters.tab === 'rules' ||
+            filters.tab === 'mcp-connectors') && (
+            <div className="mb-4 flex items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg overflow-x-auto no-scrollbar w-full sm:w-fit">
+              {(
+                [
+                  { tab: 'sources' as NavTab, label: 'Lead Sources', icon: PlayCircle, visible: true },
+                  { tab: 'rules' as NavTab, label: 'Qualification Rules', icon: Scale, visible: canAdminAnyScope },
+                  { tab: 'mcp-connectors' as NavTab, label: 'MCP Connectors', icon: Plug, visible: true },
+                ] as const
+              )
+                .filter((sub) => sub.visible)
+                .map((sub) => {
+                  const SubIcon = sub.icon;
+                  const active = filters.tab === sub.tab;
+                  return (
+                    <button
+                      key={sub.tab}
+                      type="button"
+                      onClick={() => handleNavigate(sub.tab)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-[#5A189A] text-white'
+                          : 'text-[#5C6470] hover:text-[#1A1A1A] hover:bg-[#F5F6F8]'
+                      }`}
+                    >
+                      <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                      <span>{sub.label}</span>
+                    </button>
+                  );
+                })}
+            </div>
           )}
 
           {filters.tab === 'create-scope' &&
             (permissions.canCreateScope ? (
               <CreateScopeView
                 config={config}
-                existingCustomSources={customSources}
-                existingScopes={scopes}
+                isAdmin={permissions.isAdmin}
+                existingConnectors={mcpConnectors}
                 onCancel={() => handleNavigate('scopes')}
                 onCreateScope={async ({
                   scope,
                   rules: draftRules,
                   customSources: draftSources,
+                  mcpConnectors: draftMcpConnectors = [],
                   launchImmediately,
                 }) => {
                   const newScopeId = await createHarvestScopeWithResources({
@@ -2472,16 +2812,59 @@ function PortalShell() {
                     rules: draftRules.map((r) => ({ ...r, isDeleted: false })),
                     customSources: draftSources,
                   });
+
+                  let attachedMcpCount = 0;
+                  for (const item of draftMcpConnectors) {
+                    const targetScopeId =
+                      item.connector.scopeId === 'ALL' && permissions.isAdmin
+                        ? 'ALL'
+                        : newScopeId;
+                    try {
+                      const savedMcpId = await saveMcpConnector(uid, {
+                        ...item.connector,
+                        scopeId: targetScopeId,
+                      });
+                      if (item.connector.authType !== 'none' && item.localAuthToken) {
+                        setMcpConnectorToken(savedMcpId, item.localAuthToken);
+                      }
+                      attachedMcpCount += 1;
+                    } catch {
+                      // Non-fatal if an individual optional MCP attachment fails
+                    }
+                  }
+
                   await updateDailyConfig(uid, { activeScopeId: newScopeId });
+                  if (attachedMcpCount > 0) {
+                    showToast(
+                      `Created "${scope.name}" and attached ${attachedMcpCount} MCP connector${attachedMcpCount === 1 ? '' : 's'}.`,
+                      'success',
+                    );
+                  }
+
                   if (launchImmediately) {
                     const createdScope: HarvestScopeRecord = {
                       ...scope,
                       scopeId: newScopeId,
                       ownerId: uid,
                     };
+                    const createdRules: GateRuleRecord[] = draftRules.map((r, idx) => ({
+                      ...r,
+                      ruleId: `draft_rule_${idx}`,
+                      ownerId: uid,
+                      scopeId: newScopeId,
+                      isDeleted: false,
+                    }));
+                    const createdCustomSources: CustomSourceRecord[] = draftSources.map((s, idx) => ({
+                      ...s,
+                      sourceId: `draft_src_${idx}`,
+                      ownerId: uid,
+                      scopeId: newScopeId,
+                    }));
                     await executePipeline({
                       scope: createdScope,
                       triggerMode: 'daily_batch',
+                      overrideRules: createdRules,
+                      overrideCustomSources: createdCustomSources,
                     });
                   } else {
                     setJustCreatedScopeId(newScopeId);
@@ -2509,6 +2892,7 @@ function PortalShell() {
               canRun={canRunAnyScope}
               canRunScope={canRunForScope}
               canCreateScope={permissions.canCreateScope}
+              canDownload={permissions.canDownload}
               isAdmin={permissions.isAdmin}
               canManageScope={canAdminForScope}
               canDeleteScope={(scopeId) => permissions.isAdmin || ownedScopeIds.has(scopeId)}
@@ -2552,6 +2936,10 @@ function PortalShell() {
               onRunScope={(scope) =>
                 executePipeline({ scope, triggerMode: 'daily_batch' })
               }
+              onDownloadAllScopes={handleDownloadAllScopesXlsx}
+              onSyncDatabases={async () => {
+                await handleSyncDatabases();
+              }}
             />
           )}
 
@@ -2619,15 +3007,18 @@ function PortalShell() {
               }}
               onSaveCustomSource={async (src) => {
                 if (!canAdminForScope(src.scopeId)) return;
+                const existing = src.sourceId
+                  ? customSources.find((c) => c.sourceId === src.sourceId)
+                  : undefined;
                 try {
                   await saveCustomSource(uid, {
                     ...src,
-                    jsonArrayPath: '',
-                    jsonWebsiteField: 'website',
-                    jsonNameField: 'name',
-                    jsonCityField: 'city',
-                    cssLinkSelector: 'a[href^="http"]',
-                    manualListText: src.manualListText || '',
+                    jsonArrayPath: existing?.jsonArrayPath ?? '',
+                    jsonWebsiteField: existing?.jsonWebsiteField ?? 'website',
+                    jsonNameField: existing?.jsonNameField ?? 'name',
+                    jsonCityField: existing?.jsonCityField ?? 'city',
+                    cssLinkSelector: existing?.cssLinkSelector ?? '',
+                    manualListText: src.manualListText ?? existing?.manualListText ?? '',
                   });
                   showToast(
                     src.sourceId ? `Updated source "${src.name}".` : `Added source "${src.name}".`,
@@ -2671,23 +3062,38 @@ function PortalShell() {
                     }
                   }
 
-                  const existingRuleKeys = new Set(
+                  const existingNameKeys = new Set(
                     rulesMode === 'merge'
                       ? existingScopeRules.map(
-                          (r) => `${r.category}:${r.code.trim().toLowerCase()}`,
+                          (r) => `${r.category}:${r.name.trim().toLowerCase()}`,
                         )
                       : [],
                   );
+                  const usedCodes = new Set(
+                    rulesMode === 'merge'
+                      ? existingScopeRules
+                          .map((r) => String(r.code || '').trim().toUpperCase())
+                          .filter(Boolean)
+                      : [],
+                  );
                   let addedRules = 0;
-                  let sortCursor = rulesMode === 'merge' ? existingScopeRules.length * 10 + 10 : 10;
+                  let sortCursor =
+                    rulesMode === 'merge'
+                      ? existingScopeRules.reduce((max, r) => Math.max(max, r.sortOrder || 0), 0) + 10
+                      : 10;
                   for (const rule of rulesToAdd) {
-                    const key = `${rule.category}:${rule.code.trim().toLowerCase()}`;
-                    if (existingRuleKeys.has(key)) continue;
-                    existingRuleKeys.add(key);
+                    const nameKey = `${rule.category}:${rule.name.trim().toLowerCase()}`;
+                    if (existingNameKeys.has(nameKey)) continue;
+                    existingNameKeys.add(nameKey);
+                    const allocatedCode = allocateUniqueRuleCode(
+                      rule.category,
+                      rule.code,
+                      usedCodes,
+                    );
                     await saveGateRule(uid, {
                       scopeId,
                       category: rule.category,
-                      code: rule.code,
+                      code: allocatedCode,
                       name: rule.name,
                       description: rule.description,
                       purposeCode: rule.purposeCode,
@@ -2704,11 +3110,12 @@ function PortalShell() {
                   const existingSourceUrls = new Set(
                     customSources
                       .filter((c) => c.scopeId === scopeId)
-                      .map((c) => c.endpointUrl.trim().toLowerCase().replace(/\/+$/, '')),
+                      .map((c) => normalizeSourceUrlKey(c.endpointUrl))
+                      .filter(Boolean),
                   );
                   let addedSources = 0;
                   for (const src of customSourcesToAdd) {
-                    const normUrl = src.endpointUrl.trim().toLowerCase().replace(/\/+$/, '');
+                    const normUrl = normalizeSourceUrlKey(src.endpointUrl);
                     if (!normUrl || existingSourceUrls.has(normUrl)) continue;
                     existingSourceUrls.add(normUrl);
                     await saveCustomSource(uid, {
@@ -2721,7 +3128,7 @@ function PortalShell() {
                       jsonWebsiteField: 'website',
                       jsonNameField: 'name',
                       jsonCityField: 'city',
-                      cssLinkSelector: 'a[href^="http"]',
+                      cssLinkSelector: '',
                       manualListText: '',
                     });
                     addedSources += 1;
@@ -2817,6 +3224,7 @@ function PortalShell() {
 
           {filters.tab === 'audit-trail' && (
             <AuditTrailView
+              key={activeScopeId || 'no-scope'}
               scopes={scopes}
               runs={runs}
               leads={leads}
@@ -2848,6 +3256,7 @@ function PortalShell() {
               activeFilterCount={activeFilterCount}
               canDownload={permissions.canDownload}
               canRun={canRunForScope(activeScopeId)}
+              isAdmin={permissions.isAdmin}
               canDeleteLead={canDeleteLead}
               isPipelineRunning={isPipelineRunning}
               enrichingLeadIds={enrichingLeadIds}
@@ -2863,6 +3272,7 @@ function PortalShell() {
               onDeleteLead={handleDeleteLead}
               onDeleteLeadsBulk={handleDeleteLeadsBulk}
               onReAuditAndEnrichLeads={handleReAuditAndEnrichLeads}
+              onDownloadAllScopes={handleDownloadAllScopesXlsx}
               onExportFiltered={async (filteredLeads) => {
                 if (!permissions.canDownload) {
                   showToast('Download permission is required to export records.', 'error');
@@ -2875,7 +3285,7 @@ function PortalShell() {
                 try {
                   const leadIds = new Set(filteredLeads.map((l) => l.leadId));
                   const matchingContacts = contacts.filter((c) => leadIds.has(c.leadId));
-                  await apiDownloadXlsx({ leads: filteredLeads, contacts: matchingContacts });
+                  await apiDownloadXlsx({ leads: filteredLeads, contacts: matchingContacts, scopes });
                   showToast(`Downloaded ${filteredLeads.length} lead(s) to Excel.`, 'success');
                 } catch (err) {
                   showToast(
@@ -2929,10 +3339,12 @@ function PortalShell() {
               filters={filters}
               activeFilterCount={activeFilterCount}
               canDownload={permissions.canDownload}
+              isAdmin={permissions.isAdmin}
               onUpdateFilters={handleUpdateFilters}
               onResetFilters={resetFilters}
               onCopyLink={copyShareableLink}
               onSelectLead={handleSelectLead}
+              onExportAllScopesXlsx={handleDownloadAllScopesXlsx}
               onExportXlsx={async (leadsToExport, contactsToExport) => {
                 if (!permissions.canDownload) {
                   showToast('Download permission is required to export contacts.', 'error');
@@ -2943,9 +3355,14 @@ function PortalShell() {
                   return;
                 }
                 try {
-                  await apiDownloadXlsx({ leads: leadsToExport, contacts: contactsToExport });
+                  await apiDownloadXlsx({ leads: leadsToExport, contacts: contactsToExport, scopes });
+                  const exportedCompaniesCount = buildCompanyContactRows(
+                    leadsToExport,
+                    contactsToExport,
+                    { includeLeadsWithoutContacts: true, includeLeadsWithDirectChannels: true },
+                  ).length;
                   showToast(
-                    `Downloaded ${contactsToExport.length} contact(s) to Excel.`,
+                    `Downloaded ${exportedCompaniesCount} ${exportedCompaniesCount === 1 ? 'company' : 'companies'} (${contactsToExport.length} contact${contactsToExport.length === 1 ? '' : 's'}) to Excel.`,
                     'success',
                   );
                 } catch (err) {
@@ -3133,7 +3550,28 @@ function PortalShell() {
               />
             ) : (
               <div className="bg-white border border-[#E5E7EB] rounded-lg p-8 text-center text-sm text-[#5C6470]">
-                Administrator access is required to manage team permissions.
+                Super Admin access is required to manage team permissions.
+              </div>
+            ))}
+
+          {filters.tab === 'tech-logs' &&
+            (permissions.isAdmin ? (
+              <TechLogsView
+                activePersona={permissions.userType}
+                scopes={scopes}
+                runs={runs}
+                initialRunId={filters.runId}
+                onSyncDatabases={handleSyncDatabases}
+                syncingDatabases={syncingDatabases}
+                lastSyncReport={lastSyncReport}
+                onNavigate={(tab, opts) => {
+                  if (opts?.scopeId) handleNavigate(tab, { scopeId: opts.scopeId });
+                  else handleNavigate(tab);
+                }}
+              />
+            ) : (
+              <div className="bg-white border border-[#E5E7EB] rounded-lg p-8 text-center text-sm text-[#5C6470]">
+                Super Admin View is required to inspect technical logs and version management audit history.
               </div>
             ))}
         </main>
@@ -3147,19 +3585,26 @@ function PortalShell() {
         <div className="grid grid-cols-5 h-16 items-center">
           {(
             [
-              { tab: 'home', label: 'Home', icon: Home },
+              { tab: 'home', label: 'Home', icon: Home, matchTabs: ['home'] },
               canRunAnyScope
-                ? { tab: 'console', label: 'Find', icon: Terminal }
-                : { tab: 'scopes', label: 'Scopes', icon: Layers },
-              { tab: 'leads', label: 'Leads', icon: Database },
-              { tab: 'contacts', label: 'Contacts', icon: FileSpreadsheet },
-            ] as Array<{ tab: NavTab; label: string; icon: typeof Home }>
-          ).map((item) => {
+                ? { tab: 'console', label: 'Run', icon: Terminal, matchTabs: ['console'] }
+                : { tab: 'contacts', label: 'Contacts', icon: FileSpreadsheet, matchTabs: ['contacts'] },
+              {
+                tab: 'leads',
+                label: 'Leads',
+                icon: Database,
+                matchTabs: canRunAnyScope
+                  ? ['leads', 'gate-exceptions', 'contacts']
+                  : ['leads', 'gate-exceptions'],
+              },
+              { tab: 'scopes', label: 'Scopes', icon: Layers, matchTabs: ['scopes', 'scope-detail', 'create-scope'] },
+            ] as Array<{ tab: NavTab; label: string; icon: typeof Home; matchTabs: NavTab[] }>
+          ).map((item, idx) => {
             const Icon = item.icon;
-            const active = filters.tab === item.tab;
+            const active = item.matchTabs.includes(filters.tab);
             return (
               <button
-                key={item.tab}
+                key={`${item.tab}-${idx}`}
                 type="button"
                 onClick={() => handleMobileNavigate(item.tab)}
                 className={`flex flex-col items-center justify-center min-h-[48px] gap-1 transition-colors ${
@@ -3176,7 +3621,7 @@ function PortalShell() {
             onClick={() => setMobileMenuOpen(true)}
             className={`flex flex-col items-center justify-center min-h-[48px] gap-1 transition-colors ${
               mobileMenuOpen ||
-              !['home', 'scopes', 'console', 'contacts', 'leads'].includes(filters.tab)
+              ['audit-trail', 'sources', 'rules', 'mcp-connectors', 'ai-settings', 'admin-access', 'tech-logs'].includes(filters.tab)
                 ? 'text-[#5A189A]'
                 : 'text-[#5C6470]'
             }`}
@@ -3262,7 +3707,7 @@ function PortalShell() {
         onExecuteAction={handleExecuteAssistantAction}
         onRevertCodeFile={async (filePath, previousContent) => {
           if (!user || !permissions.canEditCode) {
-            return { ok: false, message: 'Tech User or Super Admin mode is required.' };
+            return { ok: false, message: 'Super Admin View is required.' };
           }
           const token = await user.getIdToken();
           const res = await apiFetchJson<WorkspaceCodeApplyResponse>(

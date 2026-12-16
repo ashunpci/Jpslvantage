@@ -15,6 +15,8 @@ import { normalizeDomain } from './domain.ts';
 import { extractJsonFromModelText } from './gemini.ts';
 import { safeFetch } from './ssrf.ts';
 import { redactSecret } from '../src/shared/keyFormats.ts';
+import { resolveServerEnrichmentKey } from './enrichmentContext.ts';
+import { logTechEvent } from './techLogger.ts';
 
 const TINYFISH_RUN_ASYNC_ENDPOINT = 'https://agent.tinyfish.ai/v1/automation/run-async';
 const TINYFISH_RUNS_BASE_URL = 'https://agent.tinyfish.ai/v1/runs';
@@ -75,14 +77,8 @@ function sanitizeHttpUrl(raw: unknown): string {
   }
 }
 
-export function getTinyFishApiKey(): string {
-  return (
-    process.env.TINYFISH_API_KEY ||
-    process.env.TINY_FISH_API_KEY ||
-    process.env.TINYFISH_KEY ||
-    process.env.TINYFISH ||
-    ''
-  ).trim();
+export function getTinyFishApiKey(explicitOverrideKey?: string): string {
+  return resolveServerEnrichmentKey('tinyfish', explicitOverrideKey);
 }
 
 export function isTinyFishConfigured(): boolean {
@@ -399,8 +395,9 @@ export async function runSingleTinyFishDiagnostic(params: {
   companyName?: string;
   location?: string;
   timeoutMs?: number;
+  apiKey?: string;
 }): Promise<TinyFishDiagnosticResult> {
-  const apiKey = getTinyFishApiKey();
+  const apiKey = getTinyFishApiKey(params.apiKey);
   const domain = normalizeDomain(params.domain);
   if (!apiKey) {
     return {
@@ -410,7 +407,7 @@ export async function runSingleTinyFishDiagnostic(params: {
       httpStatus: 0,
       latencyMs: 0,
       result: null,
-      message: 'TINYFISH_API_KEY is not configured in server Secrets.',
+      message: 'TINYFISH_API_KEY is not configured. Paste a key in AI & Enrichment Settings or configure server Secrets.',
     };
   }
   if (!domain) {
@@ -540,6 +537,15 @@ export async function runSingleTinyFishDiagnostic(params: {
               message: `TinyFish run ${runId} completed in ${(latencyMs / 1000).toFixed(1)}s, but no structured entity or contact fields were extracted.`,
             };
           }
+          logTechEvent({
+            subsystem: 'bot',
+            level: 'info',
+            provider: 'tinyfish',
+            domain,
+            durationMs: latencyMs,
+            status: lastHttpStatus,
+            message: `TinyFish Web Agent completed for ${domain}${lastSteps ? ` (${lastSteps} steps)` : ''}`,
+          });
           return {
             ok: true,
             configured: true,

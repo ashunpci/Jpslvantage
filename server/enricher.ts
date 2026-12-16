@@ -46,6 +46,9 @@ import {
 import { extractJsonFromModelText, generateWithModelPolicy, Type } from './gemini.ts';
 import { safeFetch } from './ssrf.ts';
 import { enrichLeadWithTinyFish } from './tinyfish.ts';
+import { resolveServerEnrichmentKey } from './enrichmentContext.ts';
+import { logTechEvent } from './techLogger.ts';
+import { redactSecret } from '../src/shared/keyFormats.ts';
 
 const DIN_STRICT_REGEX = /^\d{8}$/;
 const VALID_ENTITY_TYPES: McaEntityType[] = [
@@ -735,11 +738,12 @@ interface ExternalApiPerson {
 }
 
 /**
- * Optional Stage 3 connector: GetLeads decision-maker API (only runs when GETLEADS_API_KEY is set).
+ * Optional Stage 3 connector: GetLeads decision-maker API (runs when configured via UI or GETLEADS_API_KEY).
  */
-async function fetchGetLeadsContacts(domain: string): Promise<ExternalApiPerson[]> {
-  const apiKey = (process.env.GETLEADS_API_KEY || '').trim();
+async function fetchGetLeadsContacts(domain: string, explicitApiKey?: string): Promise<ExternalApiPerson[]> {
+  const apiKey = resolveServerEnrichmentKey('getleads', explicitApiKey);
   if (!apiKey || !domain) return [];
+  const startedAt = Date.now();
   try {
     const res = await safeFetch(
       'https://app.getleads.io/api/v1/contacts/search',
@@ -754,6 +758,15 @@ async function fetchGetLeadsContacts(domain: string): Promise<ExternalApiPerson[
       },
       5500,
     );
+    logTechEvent({
+      subsystem: 'api',
+      level: res.ok ? 'info' : 'warn',
+      provider: 'getleads',
+      domain,
+      status: res.status,
+      durationMs: Date.now() - startedAt,
+      message: `GetLeads lookup for ${domain} -> HTTP ${res.status}`,
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as {
       contacts?: Array<{
@@ -802,26 +815,110 @@ async function fetchGetLeadsContacts(domain: string): Promise<ExternalApiPerson[
         };
       })
       .filter((p) => p.fullName && p.rawTitle);
-  } catch {
+  } catch (err) {
+    logTechEvent({
+      subsystem: 'api',
+      level: 'warn',
+      provider: 'getleads',
+      domain,
+      durationMs: Date.now() - startedAt,
+      message: `GetLeads lookup failed for ${domain}: ${redactSecret(err instanceof Error ? err.message : String(err), [apiKey])}`,
+    });
     return [];
   }
 }
 
+export async function testGetLeadsConnection(params: {
+  domain?: string;
+  apiKey?: string;
+}): Promise<{ ok: boolean; configured: boolean; domain: string; count: number; message: string }> {
+  const apiKey = resolveServerEnrichmentKey('getleads', params.apiKey);
+  const domain = normalizeDomain(params.domain || 'razorpay.com') || 'razorpay.com';
+  if (!apiKey) {
+    return {
+      ok: false,
+      configured: false,
+      domain,
+      count: 0,
+      message: 'GETLEADS_API_KEY is not configured. Paste a key first to enable GetLeads.',
+    };
+  }
+  try {
+    const res = await safeFetch(
+      'https://app.getleads.io/api/v1/contacts/search',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'x-api-key': apiKey,
+        },
+        body: JSON.stringify({ domain, limit: 3 }),
+      },
+      7500,
+    );
+    if (!res.ok) {
+      const errText = redactSecret((await res.text().catch(() => '')).slice(0, 180), [apiKey]);
+      return {
+        ok: false,
+        configured: true,
+        domain,
+        count: 0,
+        message: `GetLeads returned HTTP ${res.status}${errText ? `: ${errText}` : ''}`,
+      };
+    }
+    const data = (await res.json()) as { contacts?: unknown[]; data?: unknown[] };
+    const rows = Array.isArray(data.contacts)
+      ? data.contacts
+      : Array.isArray(data.data)
+        ? data.data
+        : [];
+    return {
+      ok: true,
+      configured: true,
+      domain,
+      count: rows.length,
+      message: `GetLeads connected cleanly for ${domain} (${rows.length} contact record(s) returned).`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      domain,
+      count: 0,
+      message: `GetLeads request failed: ${redactSecret(err instanceof Error ? err.message : String(err), [apiKey])}`,
+    };
+  }
+}
+
 /**
- * Optional Stage 3 connector: Hunter.io v2 Domain Search (only runs when HUNTER_API_KEY is set).
+ * Optional Stage 3 connector: Hunter.io v2 Domain Search (runs when configured via UI or HUNTER_API_KEY).
  */
-async function fetchHunterContacts(domain: string): Promise<{
+async function fetchHunterContacts(
+  domain: string,
+  explicitApiKey?: string,
+): Promise<{
   people: ExternalApiPerson[];
   acceptAll: boolean;
 }> {
-  const apiKey = (process.env.HUNTER_API_KEY || '').trim();
+  const apiKey = resolveServerEnrichmentKey('hunter', explicitApiKey);
   if (!apiKey || !domain) return { people: [], acceptAll: false };
+  const startedAt = Date.now();
   try {
     const res = await safeFetch(
       `https://api.hunter.io/v2/domain-search?domain=${encodeURIComponent(domain)}&limit=5&api_key=${encodeURIComponent(apiKey)}`,
       { headers: { Accept: 'application/json' } },
       5500,
     );
+    logTechEvent({
+      subsystem: 'api',
+      level: res.ok ? 'info' : 'warn',
+      provider: 'hunter',
+      domain,
+      status: res.status,
+      durationMs: Date.now() - startedAt,
+      message: `Hunter.io lookup for ${domain} -> HTTP ${res.status}`,
+    });
     if (!res.ok) return { people: [], acceptAll: false };
     const payload = (await res.json()) as {
       data?: {
@@ -860,8 +957,67 @@ async function fetchHunterContacts(domain: string): Promise<{
       })
       .filter((p) => p.fullName || p.email);
     return { people, acceptAll };
-  } catch {
+  } catch (err) {
+    logTechEvent({
+      subsystem: 'api',
+      level: 'warn',
+      provider: 'hunter',
+      domain,
+      durationMs: Date.now() - startedAt,
+      message: `Hunter.io lookup failed for ${domain}: ${redactSecret(err instanceof Error ? err.message : String(err), [apiKey])}`,
+    });
     return { people: [], acceptAll: false };
+  }
+}
+
+export async function testHunterConnection(params: {
+  domain?: string;
+  apiKey?: string;
+}): Promise<{ ok: boolean; configured: boolean; domain: string; count: number; message: string }> {
+  const apiKey = resolveServerEnrichmentKey('hunter', params.apiKey);
+  const domain = normalizeDomain(params.domain || 'razorpay.com') || 'razorpay.com';
+  if (!apiKey) {
+    return {
+      ok: false,
+      configured: false,
+      domain,
+      count: 0,
+      message: 'HUNTER_API_KEY is not configured. Paste a key first to enable Hunter.io.',
+    };
+  }
+  try {
+    const res = await safeFetch(
+      `https://api.hunter.io/v2/domain-search?domain=${encodeURIComponent(domain)}&limit=3&api_key=${encodeURIComponent(apiKey)}`,
+      { headers: { Accept: 'application/json' } },
+      7500,
+    );
+    if (!res.ok) {
+      const errText = redactSecret((await res.text().catch(() => '')).slice(0, 180), [apiKey]);
+      return {
+        ok: false,
+        configured: true,
+        domain,
+        count: 0,
+        message: `Hunter.io returned HTTP ${res.status}${errText ? `: ${errText}` : ''}`,
+      };
+    }
+    const payload = (await res.json()) as { data?: { emails?: unknown[] } };
+    const count = Array.isArray(payload.data?.emails) ? payload.data.emails.length : 0;
+    return {
+      ok: true,
+      configured: true,
+      domain,
+      count,
+      message: `Hunter.io v2 connected cleanly for ${domain} (${count} email record(s) found).`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      domain,
+      count: 0,
+      message: `Hunter.io request failed: ${redactSecret(err instanceof Error ? err.message : String(err), [apiKey])}`,
+    };
   }
 }
 

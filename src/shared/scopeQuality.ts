@@ -71,6 +71,135 @@ export function clampDailyEmailTarget(raw?: number): number {
 }
 
 /**
+ * Canonical comparison key for custom source URLs so http/https, www., and trailing slashes
+ * match reliably when removing broken sources or deduplicating newly suggested URLs.
+ */
+export function normalizeSourceUrlKey(raw?: string): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const withScheme = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+  try {
+    const u = new URL(withScheme);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const path = u.pathname.replace(/\/+$/, '').toLowerCase();
+    const query = u.search ? u.search.toLowerCase() : '';
+    return `${host}${path}${query}`;
+  } catch {
+    return clean
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/^www\./, '')
+      .replace(/\/+$/, '');
+  }
+}
+
+/**
+ * Normalizes a rule code for resilient matching (e.g. "Gate 06", "G-6", "G6" -> "G6").
+ */
+export function normalizeRuleCodeKey(raw?: string): string {
+  const upper = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  if (!upper) return '';
+  const m = upper.match(/^(ICP|GATE|G|EXCLUSION|EXCL|EX|E|SIGNAL|SIG|S)0*(\d+)$/);
+  if (m) {
+    const rawPrefix = m[1];
+    const num = m[2];
+    const canonPrefix =
+      rawPrefix === 'ICP'
+        ? 'ICP'
+        : rawPrefix === 'GATE' || rawPrefix === 'G'
+          ? 'G'
+          : rawPrefix === 'SIGNAL' || rawPrefix === 'SIG' || rawPrefix === 'S'
+            ? 'S'
+            : 'E';
+    return `${canonPrefix}${num}`;
+  }
+  return upper;
+}
+
+/**
+ * Matches a rule update payload against existing scope rules by exact code,
+ * normalized code alias (e.g. "Gate 6" -> "G6"), or exact rule name.
+ */
+export function findMatchingRuleForUpdate<T extends { code: string; name: string }>(
+  existingRules: T[],
+  update: { code?: string; name?: string },
+): T | undefined {
+  const exactCode = String(update.code || '').trim().toUpperCase();
+  if (exactCode) {
+    const exactMatch = existingRules.find(
+      (r) => String(r.code || '').trim().toUpperCase() === exactCode,
+    );
+    if (exactMatch) return exactMatch;
+
+    const normKey = normalizeRuleCodeKey(exactCode);
+    if (normKey) {
+      const normMatch = existingRules.find(
+        (r) => normalizeRuleCodeKey(r.code) === normKey,
+      );
+      if (normMatch) return normMatch;
+    }
+  }
+
+  const targetName = String(update.name || '').trim().toLowerCase();
+  if (targetName) {
+    return existingRules.find(
+      (r) => String(r.name || '').trim().toLowerCase() === targetName,
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Allocates a guaranteed unique uppercase rule code so newly suggested gates/rules
+ * are never silently dropped when AI picks a code that already exists on the scope.
+ */
+export function allocateUniqueRuleCode(
+  category: GateRuleCategory,
+  desiredCode: string,
+  usedExactCodes: Set<string>,
+): string {
+  const usedNorm = new Set<string>(
+    Array.from(usedExactCodes).map((c) => normalizeRuleCodeKey(c)),
+  );
+  const cleaned = String(desiredCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 16);
+
+  if (
+    cleaned &&
+    !usedExactCodes.has(cleaned) &&
+    !usedNorm.has(normalizeRuleCodeKey(cleaned))
+  ) {
+    usedExactCodes.add(cleaned);
+    return cleaned;
+  }
+
+  const prefix =
+    category === 'ICP' ? 'ICP' : category === 'GATE' ? 'G' : category === 'EXCLUSION' ? 'E' : 'S';
+  let seq = 1;
+  while (seq < 500) {
+    const candidate =
+      category === 'ICP' ? `${prefix}-${String(seq).padStart(2, '0')}` : `${prefix}${seq}`;
+    if (
+      !usedExactCodes.has(candidate) &&
+      !usedNorm.has(normalizeRuleCodeKey(candidate))
+    ) {
+      usedExactCodes.add(candidate);
+      return candidate;
+    }
+    seq += 1;
+  }
+  const fallback = `${prefix}${Date.now().toString().slice(-4)}`;
+  usedExactCodes.add(fallback);
+  return fallback;
+}
+
+/**
  * Pure deterministic scope readiness & daily yield audit (runs instantly in browser during config
  * AND on server before/after live URL probes and AI review).
  * Dynamically benchmarks against the scope's configured dailyEmailTarget (not restricted to 50).

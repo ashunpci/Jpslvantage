@@ -4,7 +4,8 @@ import {
   shouldExecuteStage4ForLead,
 } from '../shared/leadOperations.ts';
 import { getApplicableMcpConnectorsForScope } from '../shared/mcpApplicability.ts';
-import { isCrossBorderFxScope } from '../shared/scopeMode.ts';
+import { selectRelevantCrossScopeSources } from '../shared/relevantSources.ts';
+import { detectScopeTargetingMode, isCrossBorderFxScope } from '../shared/scopeMode.ts';
 import type {
   CrawledPageData,
   CrawlResultPayload,
@@ -23,6 +24,7 @@ import type {
   PipelineStageMode,
   RunTriggerMode,
 } from '../shared/types.ts';
+import { auth } from './firebase.ts';
 import {
   applyMcpExecutionToLead,
   createPipelineRunRecord,
@@ -32,11 +34,12 @@ import {
   persistEnrichmentAndContacts,
   persistGateAudit,
   randomId,
+  savePipelineRunTechLogs,
   updatePipelineRunRecord,
   upsertDiscoveredLead,
 } from './firestoreStore.ts';
 import { getMcpConnectorToken } from './mcpSecrets.ts';
-import { apiFetchJson } from './safeJson.ts';
+import { apiFetchJson, apiFetchRunTechLogs } from './safeJson.ts';
 
 async function runApplicableMcpConnectorsForLead(params: {
   ownerId: string;
@@ -75,7 +78,11 @@ async function runApplicableMcpConnectorsForLead(params: {
       const result = await apiFetchJson<McpExecuteResponse>('/api/mcp/execute', {
         method: 'POST',
         signal: params.signal,
-        extraHeaders: token ? { 'x-mcp-auth-token': token } : undefined,
+        extraHeaders: {
+          ...(token ? { 'x-mcp-auth-token': token } : {}),
+          ...(params.runId ? { 'x-run-id': params.runId } : {}),
+          ...(params.lead.scopeId ? { 'x-scope-id': params.lead.scopeId } : {}),
+        },
         body: {
           endpointUrl: conn.endpointUrl,
           authType: conn.authType,
@@ -179,6 +186,7 @@ export interface LivePipelineProgress {
 export interface RunPipelineOptions {
   ownerId: string;
   scope: HarvestScopeRecord;
+  allScopes?: HarvestScopeRecord[];
   config: DailyConfigRecord;
   activeRules: GateRuleRecord[];
   customSources: CustomSourceRecord[];
@@ -267,6 +275,10 @@ function candidateFromExistingLead(lead: LeadMasterRecord): DiscoveredCandidate 
     rawCardPayload: '',
     email: lead.primaryEmail || '',
     phone: lead.primaryPhone || '',
+    ...(Array.isArray(lead.competitorTags) && lead.competitorTags.length > 0
+      ? { competitorTags: lead.competitorTags }
+      : {}),
+    ...(lead.competitorEvidence ? { competitorEvidence: lead.competitorEvidence } : {}),
   };
 }
 
@@ -337,6 +349,29 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     fallbackCount: 0,
     modelNotice: `System default (${modelPolicy.defaultSystemModel})`,
     logs: [],
+  };
+
+  const runTraceHeaders = {
+    'x-run-id': runId,
+    'x-scope-id': options.scope.scopeId,
+  };
+
+  const flushRunTechLogs = async () => {
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) return;
+      const resp = await apiFetchRunTechLogs({ runId, idToken });
+      if (resp.ok && Array.isArray(resp.logs) && resp.logs.length > 0) {
+        await savePipelineRunTechLogs({
+          ownerId: options.ownerId,
+          runId,
+          scopeId: options.scope.scopeId,
+          logs: resp.logs,
+        });
+      }
+    } catch {
+      // Non-fatal: run-level log persistence failure must never break pipeline completion
+    }
   };
 
   const emit = (log?: Omit<LivePipelineLog, 'id' | 'timestamp'>) => {
@@ -509,7 +544,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
       const isDailyBatch =
         options.triggerMode === 'daily_batch' || options.triggerMode === 'stage_run';
 
-      const scopedCustomSources = isManualOrReenrich
+      const ownCustomSources = isManualOrReenrich
         ? []
         : options.customSources.filter(
             (cs) =>
@@ -517,6 +552,18 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
               cs.enabled &&
               (!options.overrideSourceIds || options.overrideSourceIds.includes(cs.sourceId)),
           );
+
+      const relevantCrossScope =
+        isManualOrReenrich || options.overrideSourceIds
+          ? { sources: [], matches: [] }
+          : selectRelevantCrossScopeSources({
+              targetScope: options.scope,
+              allScopes: options.allScopes || [options.scope],
+              allCustomSources: options.customSources,
+              maxExtraSources: 5,
+            });
+
+      const scopedCustomSources = [...ownCustomSources, ...relevantCrossScope.sources];
 
       const configuredBuiltinIds = (options.scope.enabledSources || []).filter((id) =>
         ALL_BUILTIN_SOURCE_IDS.includes(id),
@@ -559,83 +606,405 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
           .map((r) => `${r.code}: ${r.name} — ${r.description}`),
       };
 
+      const targetingMode = detectScopeTargetingMode(options.scope);
+      const entityModeLabel = targetingMode.isPersonOnly ? 'named people only' : 'operating companies only';
+      const autoMatchedCount = relevantCrossScope.sources.length;
       emit({
         phase: 'STAGE 1',
         status: 'info',
         message: isManualOrReenrich
           ? 'Parsing manual domain batch...'
-          : `Searching ${sourceIds.length} built-in source${sourceIds.length === 1 ? '' : 's'} + ${scopedCustomSources.length} custom connector${scopedCustomSources.length === 1 ? '' : 's'} + AI target audience discovery (target: ${targetTotalLeads} net-new leads, skipping ${excludeDomains.length} domains already in this scope)...`,
+          : `Fetching all ${ownCustomSources.length} mandatory scope source URL${ownCustomSources.length === 1 ? '' : 's'}${
+              autoMatchedCount > 0
+                ? ` + ${autoMatchedCount} relevant saved source${autoMatchedCount === 1 ? '' : 's'}`
+                : ''
+            }${
+              sourceIds.length > 0 ? ` + ${sourceIds.length} built-in source${sourceIds.length === 1 ? '' : 's'}` : ''
+            } (harvesting ${entityModeLabel}, target: ${targetTotalLeads} net-new leads, skipping ${excludeDomains.length} already in this scope)...`,
       });
 
-      const discoverResp = await apiFetchJson<{
+      type DiscoverApiResponse = {
         candidates: DiscoveredCandidate[];
         errors: string[];
         sourceStats: DiscoverySourceStat[];
         excludedSkippedCount?: number;
         mandatorySourcesCount?: number;
-      }>('/api/pipeline/discover', {
-        method: 'POST',
-        modelPolicy,
-        signal: options.signal,
-        body: {
-          sourceIds,
-          customSources: scopedCustomSources,
-          manualInput: options.manualInput || '',
-          limitPerSource: targetTotalLeads,
-          targetTotalLeads,
-          excludeDomains,
-          runSeed: Date.now(),
-          enforceAllBuiltinSources: false,
-          scopeContext,
-          aiMode: options.scope.aiMode,
-          modelPolicy,
-        },
-      });
+      };
 
-      for (const stat of discoverResp.sourceStats || []) {
-        if (stat.modelMeta?.usedFallback) {
-          progress.usedFallback = true;
-          progress.fallbackCount += 1;
-          progress.modelNotice = stat.modelMeta.transparencySummary;
+      const runSeedBase = Date.now();
+      const runningExcludeSet = new Set<string>(
+        excludeDomains.map((d) => String(d || '').trim().toLowerCase()).filter(Boolean),
+      );
+      const seenLeadKeys = new Set<string>();
+      const mandatoryBuckets = new Map<string, DiscoveredCandidate[]>();
+      const mandatoryOrder = scopedCustomSources.map((c) => c.sourceId);
+      const secondaryCandidates: DiscoveredCandidate[] = [];
+      const allSourceStats: DiscoverySourceStat[] = [];
+      let totalExcludedSkipped = 0;
+
+      const dedupeKeyForCandidate = (cand: DiscoveredCandidate) =>
+        targetingMode.isPersonOnly
+          ? `${(cand.companyName || '').trim().toLowerCase()}|${(cand.domain || '').trim().toLowerCase()}`
+          : (cand.domain || cand.leadId || '').trim().toLowerCase();
+
+      const absorbCandidates = (list: DiscoveredCandidate[], bucketId?: string) => {
+        let added = 0;
+        for (const cand of list || []) {
+          const key = dedupeKeyForCandidate(cand);
+          if (!key || seenLeadKeys.has(key)) continue;
+          seenLeadKeys.add(key);
+          if (!targetingMode.isPersonOnly && cand.domain) {
+            runningExcludeSet.add(cand.domain.trim().toLowerCase());
+          }
+          if (bucketId) {
+            const arr = mandatoryBuckets.get(bucketId) || [];
+            arr.push(cand);
+            mandatoryBuckets.set(bucketId, arr);
+          } else {
+            secondaryCandidates.push(cand);
+          }
+          added += 1;
         }
-        await safeLogAudit({
-          ownerId: options.ownerId,
-          runId,
-          scopeId: options.scope.scopeId,
-          sheetCategory: 'discoverySources',
-          outcome: stat.outcome,
-          phase: 'PHASE_1_DISCOVERY',
-          leadId: '',
-          domain: '',
-          companyName: stat.sourceName,
-          badge: stat.outcome === 'WORKED' ? 'SOURCE OK' : 'SOURCE FAILED',
-          summary:
-            stat.outcome === 'WORKED'
-              ? `${stat.sourceName} returned ${stat.discoveredCount} net-new candidate domains.`
-              : `${stat.sourceName} failed during discovery.`,
-          errorReason: stat.errorReason || '',
-          metricsText: `Pattern: ${stat.accessPattern} · Count: ${stat.discoveredCount}`,
-          usedFallback: Boolean(stat.modelMeta?.usedFallback),
-          activeModel: stat.modelMeta?.activeModel || stat.accessPattern,
+        return added;
+      };
+
+      const recordSourceStats = async (stats: DiscoverySourceStat[]) => {
+        for (const stat of stats || []) {
+          allSourceStats.push(stat);
+          if (stat.modelMeta?.usedFallback) {
+            progress.usedFallback = true;
+            progress.fallbackCount += 1;
+            progress.modelNotice = stat.modelMeta.transparencySummary;
+          }
+          await safeLogAudit({
+            ownerId: options.ownerId,
+            runId,
+            scopeId: options.scope.scopeId,
+            sheetCategory: 'discoverySources',
+            outcome: stat.outcome,
+            phase: 'PHASE_1_DISCOVERY',
+            leadId: '',
+            domain: '',
+            companyName: stat.sourceName,
+            badge: stat.outcome === 'WORKED' ? 'SOURCE OK' : 'SOURCE FAILED',
+            summary:
+              stat.outcome === 'WORKED'
+                ? `${stat.sourceName} returned ${stat.discoveredCount} net-new candidate ${
+                    targetingMode.isPersonOnly ? 'people' : 'companies'
+                  }.`
+                : `${stat.sourceName} failed during discovery.`,
+            errorReason: stat.errorReason || '',
+            metricsText: `Pattern: ${stat.accessPattern} · Count: ${stat.discoveredCount}`,
+            usedFallback: Boolean(stat.modelMeta?.usedFallback),
+            activeModel: stat.modelMeta?.activeModel || stat.accessPattern,
+          });
+
+          emit({
+            phase: 'STAGE 1',
+            status: stat.outcome === 'WORKED' ? 'worked' : 'failed',
+            message: `${stat.sourceName}: ${stat.discoveredCount} net-new candidates${
+              stat.errorReason ? ` (${stat.errorReason})` : ''
+            }`,
+          });
+        }
+      };
+
+      const invokeDiscoverChunk = async (chunkBody: Record<string, unknown>, timeoutMs = 52_000) =>
+        apiFetchJson<DiscoverApiResponse>('/api/pipeline/discover', {
+          method: 'POST',
+          modelPolicy,
+          signal: options.signal,
+          extraHeaders: runTraceHeaders,
+          maxAttempts: 2,
+          timeoutMs,
+          body: {
+            runSeed: runSeedBase,
+            enforceAllBuiltinSources: false,
+            scopeContext,
+            aiMode: options.scope.aiMode,
+            modelPolicy,
+            ...chunkBody,
+          },
         });
 
-        emit({
-          phase: 'STAGE 1',
-          status: stat.outcome === 'WORKED' ? 'worked' : 'failed',
-          message: `${stat.sourceName}: ${stat.discoveredCount} net-new candidates${
-            stat.errorReason ? ` (${stat.errorReason})` : ''
-          }`,
-        });
+      const currentCollectedCount = () => {
+        let count = secondaryCandidates.length;
+        for (const arr of mandatoryBuckets.values()) count += arr.length;
+        return count;
+      };
+
+      if (isManualOrReenrich) {
+        const manualResp = await invokeDiscoverChunk(
+          {
+            sourceIds: [],
+            customSources: [],
+            manualInput: options.manualInput || '',
+            limitPerSource: targetTotalLeads,
+            targetTotalLeads,
+            excludeDomains: [],
+            skipGapFill: true,
+          },
+          30_000,
+        );
+        totalExcludedSkipped += manualResp.excludedSkippedCount || 0;
+        absorbCandidates(manualResp.candidates || []);
+        await recordSourceStats(manualResp.sourceStats || []);
+      } else {
+        // 1a. Fetch EVERY mandatory scope custom source URL in fast chunks of 2 (concurrent on server)
+        //     so no single HTTP call ever exceeds proxy timeouts and one failing source never kills the run.
+        const CUSTOM_CHUNK_SIZE = 2;
+        const perCustomQuota =
+          scopedCustomSources.length > 0
+            ? Math.min(45, Math.max(12, Math.ceil((targetTotalLeads * 1.25) / scopedCustomSources.length)))
+            : 25;
+
+        for (let i = 0; i < scopedCustomSources.length; i += CUSTOM_CHUNK_SIZE) {
+          if (options.signal.aborted) break;
+          const chunk = scopedCustomSources.slice(i, i + CUSTOM_CHUNK_SIZE);
+          const chunkTarget = Math.max(perCustomQuota * chunk.length, 24);
+          try {
+            const chunkResp = await invokeDiscoverChunk(
+              {
+                sourceIds: [],
+                customSources: chunk,
+                manualInput: '',
+                limitPerSource: perCustomQuota,
+                targetTotalLeads: chunkTarget,
+                excludeDomains: Array.from(runningExcludeSet),
+                runSeed: runSeedBase + i,
+                skipGapFill: true,
+                deadlineMs: 36_000,
+              },
+              52_000,
+            );
+            totalExcludedSkipped += chunkResp.excludedSkippedCount || 0;
+            for (const cand of chunkResp.candidates || []) {
+              absorbCandidates([cand], cand.sourceId || chunk[0]?.sourceId);
+            }
+            await recordSourceStats(chunkResp.sourceStats || []);
+          } catch (chunkErr) {
+            if (options.signal.aborted) break;
+            // Fallback: isolate each source in the failed chunk individually so a single slow URL never blocks siblings
+            for (let sIdx = 0; sIdx < chunk.length; sIdx++) {
+              if (options.signal.aborted) break;
+              const singleSrc = chunk[sIdx];
+              try {
+                const singleResp = await invokeDiscoverChunk(
+                  {
+                    sourceIds: [],
+                    customSources: [singleSrc],
+                    manualInput: '',
+                    limitPerSource: perCustomQuota,
+                    targetTotalLeads: perCustomQuota,
+                    excludeDomains: Array.from(runningExcludeSet),
+                    runSeed: runSeedBase + i + sIdx + 17,
+                    skipGapFill: true,
+                    deadlineMs: 28_000,
+                  },
+                  42_000,
+                );
+                totalExcludedSkipped += singleResp.excludedSkippedCount || 0;
+                for (const cand of singleResp.candidates || []) {
+                  absorbCandidates([cand], cand.sourceId || singleSrc.sourceId);
+                }
+                await recordSourceStats(singleResp.sourceStats || []);
+              } catch (singleErr) {
+                if (options.signal.aborted) break;
+                const reason =
+                  singleErr instanceof Error
+                    ? singleErr.message
+                    : chunkErr instanceof Error
+                      ? chunkErr.message
+                      : String(singleErr);
+                await recordSourceStats([
+                  {
+                    sourceId: singleSrc.sourceId,
+                    sourceName: singleSrc.name,
+                    accessPattern: singleSrc.accessPattern,
+                    outcome: 'FAILED',
+                    discoveredCount: 0,
+                    errorReason: reason.slice(0, 500),
+                  },
+                ]);
+              }
+            }
+          }
+          progress.discoveredCount = Math.min(targetTotalLeads, currentCollectedCount());
+          emit();
+        }
+
+        // 1a-comp. Mandatory Competitor Clientele Internet Scraping when scope lists competitors
+        const configuredCompetitors = (options.scope.competitors || []).filter(
+          (c) => typeof c === 'string' && c.trim().length > 0,
+        );
+        if (configuredCompetitors.length > 0 && !options.signal.aborted) {
+          emit({
+            phase: 'STAGE 1',
+            status: 'info',
+            message: `Scanning internet clienteles of ${configuredCompetitors.length} listed competitor(s) for matching leads...`,
+          });
+          try {
+            const compResp = await apiFetchJson<{
+              candidates: DiscoveredCandidate[];
+              sourceStats: DiscoverySourceStat[];
+            }>('/api/pipeline/discover-competitors', {
+              method: 'POST',
+              modelPolicy,
+              signal: options.signal,
+              extraHeaders: runTraceHeaders,
+              maxAttempts: 2,
+              timeoutMs: 48_000,
+              body: {
+                competitors: configuredCompetitors,
+                scopeContext,
+                maxPerCompetitor: Math.min(
+                  18,
+                  Math.max(6, Math.ceil(targetTotalLeads / Math.max(1, configuredCompetitors.length))),
+                ),
+                excludeDomains: Array.from(runningExcludeSet),
+                aiMode: options.scope.aiMode,
+                modelPolicy,
+              },
+            });
+            if (!mandatoryOrder.includes('competitor_clientele')) {
+              mandatoryOrder.push('competitor_clientele');
+            }
+            absorbCandidates(compResp.candidates || [], 'competitor_clientele');
+            await recordSourceStats(compResp.sourceStats || []);
+          } catch (compErr) {
+            if (!options.signal.aborted) {
+              emit({
+                phase: 'STAGE 1',
+                status: 'skipped',
+                message: `Competitor clientele scan skipped (${
+                  compErr instanceof Error ? compErr.message : String(compErr)
+                }).`,
+              });
+            }
+          }
+          progress.discoveredCount = Math.min(targetTotalLeads, currentCollectedCount());
+          emit();
+        }
+
+        // 1b. Built-in sources (when configured and still needed)
+        const needMoreForBuiltins =
+          !options.signal.aborted &&
+          sourceIds.length > 0 &&
+          (scopedCustomSources.length === 0 || currentCollectedCount() < targetTotalLeads);
+
+        if (needMoreForBuiltins) {
+          const remainingForBuiltins = Math.max(10, targetTotalLeads - currentCollectedCount());
+          try {
+            const builtinResp = await invokeDiscoverChunk(
+              {
+                sourceIds,
+                customSources: [],
+                manualInput: '',
+                limitPerSource: remainingForBuiltins,
+                targetTotalLeads: remainingForBuiltins,
+                excludeDomains: Array.from(runningExcludeSet),
+                runSeed: runSeedBase + 101,
+                skipGapFill: false,
+                deadlineMs: 40_000,
+              },
+              54_000,
+            );
+            totalExcludedSkipped += builtinResp.excludedSkippedCount || 0;
+            absorbCandidates(builtinResp.candidates || []);
+            await recordSourceStats(builtinResp.sourceStats || []);
+          } catch (builtinErr) {
+            if (!options.signal.aborted) {
+              const reason = builtinErr instanceof Error ? builtinErr.message : String(builtinErr);
+              await recordSourceStats([
+                {
+                  sourceId: 'builtin_sources_batch',
+                  sourceName: `Built-In Directory Sources (${sourceIds.length})`,
+                  accessPattern: 'BROWSER_SPA_GROUNDED',
+                  outcome: 'FAILED',
+                  discoveredCount: 0,
+                  errorReason: reason.slice(0, 500),
+                },
+              ]);
+            }
+          }
+          progress.discoveredCount = Math.min(targetTotalLeads, currentCollectedCount());
+          emit();
+        }
+
+        // 1c. Gap-fill grounded audience discovery when mandatory custom sources yielded fewer than targetTotalLeads
+        const shouldRunGapFill =
+          !options.signal.aborted &&
+          sourceIds.length === 0 &&
+          currentCollectedCount() < targetTotalLeads &&
+          (scopedCustomSources.length === 0 || (options.scope.enableSearchGrounding ?? true));
+
+        if (shouldRunGapFill) {
+          const remainingNeeded = Math.max(10, targetTotalLeads - currentCollectedCount());
+          try {
+            const gapResp = await invokeDiscoverChunk(
+              {
+                sourceIds: [],
+                customSources: [],
+                manualInput: '',
+                limitPerSource: remainingNeeded,
+                targetTotalLeads: remainingNeeded,
+                excludeDomains: Array.from(runningExcludeSet),
+                runSeed: runSeedBase + 202,
+                skipGapFill: false,
+                deadlineMs: 36_000,
+              },
+              50_000,
+            );
+            totalExcludedSkipped += gapResp.excludedSkippedCount || 0;
+            absorbCandidates(gapResp.candidates || []);
+            await recordSourceStats(gapResp.sourceStats || []);
+          } catch (gapErr) {
+            if (!options.signal.aborted) {
+              const reason = gapErr instanceof Error ? gapErr.message : String(gapErr);
+              emit({
+                phase: 'STAGE 1',
+                status: 'skipped',
+                message: `Audience gap-fill skipped (${reason.slice(0, 180)}). Continuing with ${currentCollectedCount()} harvested candidate(s).`,
+              });
+            }
+          }
+        }
       }
 
-      const candidates = discoverResp.candidates || [];
+      // Fair round-robin selection across all mandatory scope sources first, then secondary candidates
+      const candidates: DiscoveredCandidate[] = [];
+      if (isManualOrReenrich) {
+        candidates.push(...secondaryCandidates);
+      } else {
+        const cursors = new Map<string, number>();
+        for (const sid of mandatoryOrder) cursors.set(sid, 0);
+        let progressed = true;
+        while (candidates.length < targetTotalLeads && progressed) {
+          progressed = false;
+          for (const sid of mandatoryOrder) {
+            if (candidates.length >= targetTotalLeads) break;
+            const bucket = mandatoryBuckets.get(sid) || [];
+            const idx = cursors.get(sid) || 0;
+            if (idx < bucket.length) {
+              candidates.push(bucket[idx]);
+              cursors.set(sid, idx + 1);
+              progressed = true;
+            }
+          }
+        }
+        for (const cand of secondaryCandidates) {
+          if (candidates.length >= targetTotalLeads) break;
+          candidates.push(cand);
+        }
+      }
+
       progress.totalCandidates = candidates.length;
       progress.discoveredCount = candidates.length;
-      const skippedPrev = discoverResp.excludedSkippedCount || 0;
+      const skippedPrev = totalExcludedSkipped;
       emit({
         phase: 'STAGE 1',
         status: 'info',
-        message: `Stage 1 complete: ${candidates.length} net-new candidates queued across ${discoverResp.sourceStats?.length || 0} sources${
+        message: `Stage 1 complete: ${candidates.length} net-new candidates queued across ${allSourceStats.length} sources${
           skippedPrev > 0 ? ` (${skippedPrev} previously harvested domains skipped)` : ''
         }.`,
       });
@@ -832,6 +1201,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
               method: 'POST',
               modelPolicy,
               signal: options.signal,
+              extraHeaders: runTraceHeaders,
               body: { domain: cand.domain, modelPolicy },
             });
 
@@ -962,6 +1332,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
                     method: 'POST',
                     modelPolicy,
                     signal: options.signal,
+                    extraHeaders: runTraceHeaders,
                     body: { domain: cand.domain, modelPolicy },
                   });
                   crawlPages = crawl.pages || [];
@@ -992,6 +1363,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
               method: 'POST',
               modelPolicy,
               signal: options.signal,
+              extraHeaders: runTraceHeaders,
               body: {
                 domain: cand.domain,
                 companyName: cand.companyName,
@@ -1006,6 +1378,10 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
                 entityLabel: options.scope.entityLabel,
                 targetAudiences: options.scope.targetAudiences || [],
                 evaluatorPromptContext: options.scope.evaluatorPromptContext,
+                competitors: options.scope.competitors || [],
+                existingCompetitorTags: cand.competitorTags || existingLead?.competitorTags,
+                existingCompetitorEvidence:
+                  cand.competitorEvidence || existingLead?.competitorEvidence,
                 modelPolicy,
               },
             });
@@ -1097,6 +1473,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
                       method: 'POST',
                       modelPolicy,
                       signal: options.signal,
+                      extraHeaders: runTraceHeaders,
                       body: { domain: cand.domain, modelPolicy },
                     });
                     crawlPages = crawl.pages || [];
@@ -1136,6 +1513,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
                     method: 'POST',
                     modelPolicy,
                     signal: options.signal,
+                    extraHeaders: runTraceHeaders,
                     body: {
                       domain: cand.domain,
                       companyName: cand.companyName,
@@ -1458,25 +1836,6 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
       ? `Fallback triggered ${progress.fallbackCount}x (${modelPolicy.fallbackProvider}:${modelPolicy.fallbackModel})`
       : `${getStageModeTitle(stageMode, options.importOnly)} · ${modelPolicy.defaultSystemModel}`;
 
-    await updatePipelineRunRecord(runId, {
-      status: finalStatus,
-      discoveredCount: progress.discoveredCount,
-      dedupedCount: progress.dedupedCount,
-      crawledCount: progress.crawledCount,
-      tier1Count: progress.tier1Count,
-      tier2Count: progress.tier2Count,
-      tier3Count: progress.tier3Count,
-      tier4Count: progress.tier4Count,
-      enrichedCount: progress.enrichedCount,
-      contactsFoundCount: progress.contactsFoundCount,
-      failedCount: progress.failedCount,
-      usedFallback: progress.usedFallback,
-      fallbackCount: progress.fallbackCount,
-      fallbackProvider: progress.usedFallback ? modelPolicy.fallbackProvider : '',
-      fallbackModel: progress.usedFallback ? modelPolicy.fallbackModel : '',
-      modelNotice: finalModelNotice.slice(0, 480),
-    });
-
     await safeLogAudit({
       ownerId: options.ownerId,
       runId,
@@ -1497,12 +1856,36 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
         : modelPolicy.defaultSystemModel,
     });
 
+    try {
+      await updatePipelineRunRecord(runId, {
+        status: finalStatus,
+        discoveredCount: progress.discoveredCount,
+        dedupedCount: progress.dedupedCount,
+        crawledCount: progress.crawledCount,
+        tier1Count: progress.tier1Count,
+        tier2Count: progress.tier2Count,
+        tier3Count: progress.tier3Count,
+        tier4Count: progress.tier4Count,
+        enrichedCount: progress.enrichedCount,
+        contactsFoundCount: progress.contactsFoundCount,
+        failedCount: progress.failedCount,
+        usedFallback: progress.usedFallback,
+        fallbackCount: progress.fallbackCount,
+        fallbackProvider: progress.usedFallback ? modelPolicy.fallbackProvider : '',
+        fallbackModel: progress.usedFallback ? modelPolicy.fallbackModel : '',
+        modelNotice: finalModelNotice.slice(0, 480),
+      });
+    } catch {
+      // Non-fatal: leads & audit trail are already persisted; do not mark a completed run as FATAL
+    }
+
     progress.running = false;
     progress.phaseLabel =
       finalStatus === 'completed'
         ? `${getStageModeTitle(stageMode, options.importOnly)} — Completed`
         : 'Stopped by Operator';
     progress.modelNotice = finalModelNotice;
+    await flushRunTechLogs();
     emit({
       phase: 'DONE',
       status: finalStatus === 'completed' ? 'worked' : 'skipped',
@@ -1512,11 +1895,6 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     return runId;
   } catch (fatalErr) {
     const msg = fatalErr instanceof Error ? fatalErr.message : String(fatalErr);
-    await updatePipelineRunRecord(runId, {
-      status: options.signal.aborted ? 'aborted' : 'failed',
-      failedCount: progress.failedCount + 1,
-      modelNotice: msg.slice(0, 480),
-    });
     await safeLogAudit({
       ownerId: options.ownerId,
       runId,
@@ -1534,9 +1912,32 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
       usedFallback: progress.usedFallback,
       activeModel: modelPolicy.defaultSystemModel,
     });
+    try {
+      await updatePipelineRunRecord(runId, {
+        status: options.signal.aborted ? 'aborted' : 'failed',
+        discoveredCount: progress.discoveredCount,
+        dedupedCount: progress.dedupedCount,
+        crawledCount: progress.crawledCount,
+        tier1Count: progress.tier1Count,
+        tier2Count: progress.tier2Count,
+        tier3Count: progress.tier3Count,
+        tier4Count: progress.tier4Count,
+        enrichedCount: progress.enrichedCount,
+        contactsFoundCount: progress.contactsFoundCount,
+        failedCount: progress.failedCount + 1,
+        modelNotice: msg.slice(0, 480),
+      });
+    } catch {
+      // Never allow cleanup persistence failure to leave the UI stuck in running state
+    }
+    await flushRunTechLogs();
     progress.running = false;
-    progress.phaseLabel = 'Failed';
-    emit({ phase: 'FATAL', status: 'failed', message: msg });
+    progress.phaseLabel = options.signal.aborted ? 'Stopped by Operator' : 'Failed';
+    emit({
+      phase: options.signal.aborted ? 'STOPPED' : 'FATAL',
+      status: options.signal.aborted ? 'skipped' : 'failed',
+      message: options.signal.aborted ? 'Run stopped by operator.' : msg,
+    });
     return runId;
   }
 }

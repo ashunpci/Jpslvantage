@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   AiEvaluationMode,
@@ -7,11 +8,17 @@ import type {
   ModelPolicyConfig,
 } from '../src/shared/types.ts';
 import {
+  DEFAULT_PRIMARY_GEMINI_KEY,
   detectKeyFormat,
   normalizePersonalApiKey,
   redactSecret,
   validatePersonalKeyForProvider,
 } from '../src/shared/keyFormats.ts';
+import { logTechEvent } from './techLogger.ts';
+import {
+  getServerEnrichmentIntegrationFlags,
+  getServerEnvEnrichmentFlags,
+} from './enrichmentContext.ts';
 
 export { Type };
 
@@ -21,8 +28,40 @@ const HEALTH_CACHE_TTL_MS = 60_000;
 const SEARCH_GROUNDING_COOLDOWN_MS = 3 * 60_000;
 const MAX_CONCURRENT_GEMINI = 3;
 
-let cachedHealth: { status: AiHealthStatus; expiresAt: number } | null = null;
-let searchGroundingCooldownUntil = 0;
+const requestPrimaryKeyStorage = new AsyncLocalStorage<string>();
+
+export function runWithRequestPrimaryKey<T>(primaryApiKey: string, fn: () => T): T {
+  const normalized = normalizePersonalApiKey(primaryApiKey || '');
+  return requestPrimaryKeyStorage.run(normalized, fn);
+}
+
+export function resolvePrimaryApiKey(explicitPrimaryKey?: string): {
+  apiKey: string;
+  source: 'custom_request' | 'default_primary' | 'env';
+} {
+  const explicit = normalizePersonalApiKey(explicitPrimaryKey || '');
+  if (explicit) {
+    return {
+      apiKey: explicit,
+      source: explicit === DEFAULT_PRIMARY_GEMINI_KEY ? 'default_primary' : 'custom_request',
+    };
+  }
+  const requestScoped = normalizePersonalApiKey(requestPrimaryKeyStorage.getStore() || '');
+  if (requestScoped) {
+    return {
+      apiKey: requestScoped,
+      source: requestScoped === DEFAULT_PRIMARY_GEMINI_KEY ? 'default_primary' : 'custom_request',
+    };
+  }
+  if (DEFAULT_PRIMARY_GEMINI_KEY) {
+    return { apiKey: DEFAULT_PRIMARY_GEMINI_KEY, source: 'default_primary' };
+  }
+  const envKey = normalizePersonalApiKey(process.env.GEMINI_API_KEY || '');
+  return { apiKey: envKey, source: 'env' };
+}
+
+const cachedHealthByKey = new Map<string, { status: AiHealthStatus; expiresAt: number }>();
+const searchGroundingCooldownByKey = new Map<string, number>();
 
 // In-process semaphore to prevent parallel worker bursts from triggering 429 RPM errors
 let activeGeminiCalls = 0;
@@ -115,28 +154,21 @@ async function probeGeminiModel(
 }
 
 function getEnrichmentIntegrationFlags() {
-  const tinyfishKey = (
-    process.env.TINYFISH_API_KEY ||
-    process.env.TINY_FISH_API_KEY ||
-    process.env.TINYFISH_KEY ||
-    process.env.TINYFISH ||
-    ''
-  ).trim();
-  return {
-    tinyfish: Boolean(tinyfishKey),
-    getleads: Boolean((process.env.GETLEADS_API_KEY || '').trim()),
-    hunter: Boolean((process.env.HUNTER_API_KEY || '').trim()),
-  };
+  return getServerEnrichmentIntegrationFlags();
 }
 
-export async function checkAiModelHealth(forceRefresh = false): Promise<AiHealthStatus> {
+export async function checkAiModelHealth(forceRefresh = false, explicitPrimaryKey = ''): Promise<AiHealthStatus> {
   const now = Date.now();
   const enrichmentIntegrations = getEnrichmentIntegrationFlags();
-  if (!forceRefresh && cachedHealth && cachedHealth.expiresAt > now) {
-    return { ...cachedHealth.status, cached: true, enrichmentIntegrations };
+  const enrichmentServerSecrets = getServerEnvEnrichmentFlags();
+  const resolved = resolvePrimaryApiKey(explicitPrimaryKey);
+  const systemKey = resolved.apiKey;
+  const cacheKey = systemKey || '__missing__';
+  const existing = cachedHealthByKey.get(cacheKey);
+  if (!forceRefresh && existing && existing.expiresAt > now) {
+    return { ...existing.status, cached: true, enrichmentIntegrations, enrichmentServerSecrets };
   }
 
-  const systemKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!systemKey) {
     const status: AiHealthStatus = {
       keyConfigured: false,
@@ -149,10 +181,11 @@ export async function checkAiModelHealth(forceRefresh = false): Promise<AiHealth
       checkedAt: new Date().toISOString(),
       cached: false,
       enrichmentIntegrations,
+      enrichmentServerSecrets,
       message:
-        'System GEMINI_API_KEY is not configured in environment secrets. Configure a secret or enable personal fallback.',
+        'Primary Gemini API key is not configured. Configure a primary key in AI Settings or enable personal fallback.',
     };
-    cachedHealth = { status, expiresAt: now + HEALTH_CACHE_TTL_MS };
+    cachedHealthByKey.set(cacheKey, { status, expiresAt: now + HEALTH_CACHE_TTL_MS });
     return status;
   }
 
@@ -166,9 +199,9 @@ export async function checkAiModelHealth(forceRefresh = false): Promise<AiHealth
   const latencyMs = Date.now() - start;
 
   if (searchOk) {
-    searchGroundingCooldownUntil = 0;
+    searchGroundingCooldownByKey.delete(cacheKey);
   } else {
-    searchGroundingCooldownUntil = Date.now() + SEARCH_GROUNDING_COOLDOWN_MS;
+    searchGroundingCooldownByKey.set(cacheKey, Date.now() + SEARCH_GROUNDING_COOLDOWN_MS);
   }
 
   const recommendedMode: AiEvaluationMode = liteOk
@@ -188,13 +221,23 @@ export async function checkAiModelHealth(forceRefresh = false): Promise<AiHealth
     checkedAt: new Date().toISOString(),
     cached: false,
     enrichmentIntegrations,
+    enrichmentServerSecrets,
     message:
       liteOk || hydrogenOk
-        ? `System Gemini models responsive (${latencyMs}ms).`
-        : 'System Gemini models did not respond to health probe; check quota or personal fallback.',
+        ? `Primary Gemini key (${resolved.source === 'custom_request' ? 'custom' : 'default'}) responsive (${latencyMs}ms).`
+        : 'Primary Gemini key did not respond to health probe; check quota or update key in AI Settings.',
   };
 
-  cachedHealth = { status, expiresAt: now + HEALTH_CACHE_TTL_MS };
+  cachedHealthByKey.set(cacheKey, { status, expiresAt: now + HEALTH_CACHE_TTL_MS });
+  logTechEvent({
+    level: liteOk || hydrogenOk ? 'info' : 'warn',
+    subsystem: 'ai',
+    provider: 'gemini',
+    model: status.defaultSystemModel,
+    durationMs: latencyMs,
+    message: `AI Health Check: lite=${liteOk}, hydrogen=${hydrogenOk}, search=${searchOk}`,
+    details: status.message,
+  });
   return status;
 }
 
@@ -207,6 +250,7 @@ export interface PolicyGenerateOptions {
   aiMode?: AiEvaluationMode;
   modelPolicy?: Partial<ModelPolicyConfig>;
   fallbackApiKey?: string;
+  primaryApiKey?: string;
   timeoutMs?: number;
 }
 
@@ -356,7 +400,8 @@ export async function generateWithModelPolicy(
   options: PolicyGenerateOptions,
 ): Promise<PolicyGenerateResult> {
   const timeoutMs = options.timeoutMs ?? 25_000;
-  const systemKey = (process.env.GEMINI_API_KEY || '').trim();
+  const resolvedPrimary = resolvePrimaryApiKey(options.primaryApiKey);
+  const systemKey = resolvedPrimary.apiKey;
   const preferredBaseModel = normalizeGeminiModelId(
     options.aiMode === 'hydrogen_deep'
       ? HYDROGEN_MODEL
@@ -384,7 +429,8 @@ export async function generateWithModelPolicy(
 
   if (systemKey) {
     const now = Date.now();
-    const searchAllowed = Boolean(options.useSearchGrounding) && now >= searchGroundingCooldownUntil;
+    const keyCooldownUntil = searchGroundingCooldownByKey.get(systemKey) || 0;
+    const searchAllowed = Boolean(options.useSearchGrounding) && now >= keyCooldownUntil;
 
     const systemAttempts: Array<{ model: string; useSearch: boolean; note: string }> = [];
     const addAttempt = (model: string, useSearch: boolean, note: string) => {
@@ -432,13 +478,17 @@ export async function generateWithModelPolicy(
       }
     }
 
+    let abortPrimaryKey = false;
     for (const attempt of systemAttempts) {
-      if (attempt.useSearch && Date.now() < searchGroundingCooldownUntil) {
+      if (abortPrimaryKey) break;
+      const currentCooldown = searchGroundingCooldownByKey.get(systemKey) || 0;
+      if (attempt.useSearch && Date.now() < currentCooldown) {
         continue;
       }
       lastAttemptedModel = attempt.model;
       const maxTries = attempt.useSearch ? 1 : 3;
       for (let tryIdx = 0; tryIdx < maxTries; tryIdx++) {
+        const attemptStart = Date.now();
         try {
           const result = await invokeGemini({
             apiKey: systemKey,
@@ -451,6 +501,16 @@ export async function generateWithModelPolicy(
             timeoutMs,
           });
 
+          logTechEvent({
+            level: 'info',
+            subsystem: 'ai',
+            provider: 'gemini',
+            model: attempt.model,
+            durationMs: Date.now() - attemptStart,
+            message: `AI generateContent succeeded (${attempt.model}${attempt.useSearch ? ' + Google Search' : ''})`,
+            details: `promptChars=${options.prompt.length}, outputChars=${result.text.length}, groundingUrls=${result.groundingUrls.length}`,
+          });
+
           return {
             text: result.text,
             groundingUrls: result.groundingUrls,
@@ -460,13 +520,34 @@ export async function generateWithModelPolicy(
               activeProvider: 'gemini',
               activeModel: attempt.model,
               triggerReason: primaryErrorMessage ? primaryErrorMessage.slice(0, 180) : '',
-              keyStatusNotice: 'System default model executed successfully.',
+              keyStatusNotice:
+                resolvedPrimary.source === 'custom_request'
+                  ? 'Configured custom primary Gemini key executed successfully.'
+                  : 'Primary Gemini key executed successfully.',
               transparencySummary: attempt.note,
             },
           };
         } catch (err) {
           const rawErr = err instanceof Error ? err.message : String(err);
           primaryErrorMessage = redactSecret(rawErr, [systemKey]);
+          logTechEvent({
+            level: 'warn',
+            subsystem: 'ai',
+            provider: 'gemini',
+            model: attempt.model,
+            durationMs: Date.now() - attemptStart,
+            message: `AI call failed (${attempt.model}${attempt.useSearch ? ' + Google Search' : ''}, try ${tryIdx + 1}/${maxTries})`,
+            details: primaryErrorMessage,
+          });
+
+          const isKeyExhaustedOrInvalid =
+            /\b402\b|prepayment credits|billing|API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(
+              primaryErrorMessage,
+            );
+          if (isKeyExhaustedOrInvalid) {
+            abortPrimaryKey = true;
+            break;
+          }
 
           const isRateLimit = /429|RESOURCE_EXHAUSTED|quota/i.test(primaryErrorMessage);
           const isTransient =
@@ -475,7 +556,7 @@ export async function generateWithModelPolicy(
             );
 
           if (attempt.useSearch && isRateLimit) {
-            searchGroundingCooldownUntil = Date.now() + SEARCH_GROUNDING_COOLDOWN_MS;
+            searchGroundingCooldownByKey.set(systemKey, Date.now() + SEARCH_GROUNDING_COOLDOWN_MS);
           }
 
           if (!attempt.useSearch && tryIdx < maxTries - 1 && (isTransient || isRateLimit)) {
@@ -490,7 +571,7 @@ export async function generateWithModelPolicy(
       }
     }
   } else {
-    primaryErrorMessage = 'System GEMINI_API_KEY is not configured.';
+    primaryErrorMessage = 'Primary Gemini API key is not configured.';
   }
 
   // Automatic failover path
@@ -504,7 +585,7 @@ export async function generateWithModelPolicy(
 
   if (!fallbackEnabled || !personalKey) {
     const hint = !fallbackEnabled
-      ? 'Enable Automatic Fallback and save a personal Gemini or Claude key in AI & Model Policy to fail over automatically.'
+      ? 'Update your Primary Gemini Key or enable Automatic Fallback with a backup key in AI Settings.'
       : `Automatic Fallback is enabled for ${fallbackProvider}, but no personal key was supplied in this browser session.`;
     throw new Error(
       `Primary model (${lastAttemptedModel}) failed: ${primaryErrorMessage}. ${hint}`,
@@ -518,50 +599,87 @@ export async function generateWithModelPolicy(
     );
   }
 
-  try {
-    const fallbackResult =
-      fallbackProvider === 'claude'
-        ? await invokeAnthropicClaude({
+    const fbStart = Date.now();
+    try {
+      let fallbackResult: { text: string; groundingUrls: string[] };
+      if (fallbackProvider === 'claude') {
+        fallbackResult = await invokeAnthropicClaude({
+          apiKey: validation.normalizedKey,
+          model: fallbackModel,
+          prompt: options.prompt,
+          systemInstruction: options.systemInstruction,
+          expectJson: options.expectJson,
+          timeoutMs,
+        });
+      } else {
+        const targetFallbackModel = normalizeGeminiModelId(fallbackModel);
+        try {
+          fallbackResult = await invokeGemini({
             apiKey: validation.normalizedKey,
-            model: fallbackModel,
+            model: targetFallbackModel,
             prompt: options.prompt,
             systemInstruction: options.systemInstruction,
-            expectJson: options.expectJson,
-            timeoutMs,
-          })
-        : await invokeGemini({
-            apiKey: validation.normalizedKey,
-            model: normalizeGeminiModelId(fallbackModel),
-            prompt: options.prompt,
-            systemInstruction: options.systemInstruction,
-            responseSchema: options.responseSchema,
+            responseSchema: options.useSearchGrounding ? undefined : options.responseSchema,
             expectJson: options.expectJson,
             useSearchGrounding: options.useSearchGrounding,
             timeoutMs,
           });
+        } catch (searchErr) {
+          if (!options.useSearchGrounding) throw searchErr;
+          fallbackResult = await invokeGemini({
+            apiKey: validation.normalizedKey,
+            model: targetFallbackModel,
+            prompt: options.prompt,
+            systemInstruction: options.systemInstruction,
+            responseSchema: options.responseSchema,
+            expectJson: options.expectJson,
+            useSearchGrounding: false,
+            timeoutMs,
+          });
+        }
+      }
 
-    return {
-      text: fallbackResult.text,
-      groundingUrls: fallbackResult.groundingUrls,
-      modelMeta: {
-        usedFallback: true,
-        primaryModel: requestedSystemModel,
-        activeProvider: fallbackProvider,
-        activeModel: fallbackModel,
-        triggerReason: primaryErrorMessage.slice(0, 240),
-        keyStatusNotice: `Failover active via personal ${validation.detectedFormat}.`,
-        transparencySummary: `Fallback (${fallbackProvider}:${fallbackModel}) after ${requestedSystemModel} error`,
-      },
-    };
-  } catch (fallbackErr) {
-    const cleanFallbackErr = redactSecret(
-      fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-      [personalKey, systemKey],
-    );
-    throw new Error(
-      `Primary (${requestedSystemModel}) failed (${primaryErrorMessage}) and fallback (${fallbackProvider}:${fallbackModel}) also failed: ${cleanFallbackErr}`,
-    );
-  }
+      logTechEvent({
+        level: 'info',
+        subsystem: 'ai',
+        provider: fallbackProvider,
+        model: fallbackModel,
+        durationMs: Date.now() - fbStart,
+        message: `AI fallback succeeded (${fallbackProvider}:${fallbackModel})`,
+        details: `Trigger: ${primaryErrorMessage.slice(0, 180)}`,
+      });
+
+      return {
+        text: fallbackResult.text,
+        groundingUrls: fallbackResult.groundingUrls,
+        modelMeta: {
+          usedFallback: true,
+          primaryModel: requestedSystemModel,
+          activeProvider: fallbackProvider,
+          activeModel: fallbackModel,
+          triggerReason: primaryErrorMessage.slice(0, 240),
+          keyStatusNotice: `Failover active via personal ${validation.detectedFormat}.`,
+          transparencySummary: `Fallback (${fallbackProvider}:${fallbackModel}) after ${requestedSystemModel} error`,
+        },
+      };
+    } catch (fallbackErr) {
+      const cleanFallbackErr = redactSecret(
+        fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+        [personalKey, systemKey],
+      );
+      logTechEvent({
+        level: 'error',
+        subsystem: 'ai',
+        provider: fallbackProvider,
+        model: fallbackModel,
+        durationMs: Date.now() - fbStart,
+        message: `AI fallback failed (${fallbackProvider}:${fallbackModel})`,
+        details: cleanFallbackErr,
+      });
+      throw new Error(
+        `Primary (${requestedSystemModel}) failed (${primaryErrorMessage}) and fallback (${fallbackProvider}:${fallbackModel}) also failed: ${cleanFallbackErr}`,
+      );
+    }
 }
 
 export async function testPersonalFallbackKey(params: {

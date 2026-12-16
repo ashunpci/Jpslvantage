@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import { logTechEvent } from './techLogger.ts';
 
 const BLOCKED_HOSTNAMES = new Set([
   'localhost',
@@ -126,6 +127,7 @@ export async function safeFetch(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+    const startedAt = Date.now();
     try {
       const response = await fetch(safeUrl.toString(), {
         ...init,
@@ -152,7 +154,32 @@ export async function safeFetch(
         continue;
       }
 
+      const durationMs = Date.now() - startedAt;
+      logTechEvent({
+        level: response.ok ? 'info' : 'warn',
+        subsystem: 'bot',
+        method: (init.method || 'GET').toUpperCase(),
+        targetUrl: `${safeUrl.origin}${safeUrl.pathname}`,
+        domain: safeUrl.hostname,
+        status: response.status,
+        durationMs,
+        message: `Bot HTTP ${(init.method || 'GET').toUpperCase()} ${safeUrl.hostname}${safeUrl.pathname} -> ${response.status}`,
+      });
+
       return response;
+    } catch (fetchErr) {
+      const durationMs = Date.now() - startedAt;
+      logTechEvent({
+        level: 'warn',
+        subsystem: 'bot',
+        method: (init.method || 'GET').toUpperCase(),
+        targetUrl: `${safeUrl.origin}${safeUrl.pathname}`,
+        domain: safeUrl.hostname,
+        durationMs,
+        message: `Bot HTTP ${(init.method || 'GET').toUpperCase()} ${safeUrl.hostname}${safeUrl.pathname} failed`,
+        details: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+      });
+      throw fetchErr;
     } finally {
       clearTimeout(timer);
     }

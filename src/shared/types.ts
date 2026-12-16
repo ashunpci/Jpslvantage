@@ -76,9 +76,12 @@ export type NavTab =
   | 'mcp-connectors'
   | 'ai-settings'
   | 'rules'
-  | 'admin-access';
+  | 'admin-access'
+  | 'tech-logs';
 
 export type AccessGrantRole = 'viewer' | 'operator' | 'admin';
+
+export type AccessRightLevel = 'full' | 'read_only';
 
 export type UserType = 'business' | 'tech' | 'super_admin';
 
@@ -197,6 +200,7 @@ export interface HarvestScopeRecord {
   enableSearchGrounding: boolean;
   dailyEmailTarget?: number;
   targetAudiences?: string[];
+  competitors?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -302,6 +306,8 @@ export interface LeadMasterRecord {
   crmExternalUrl?: string;
   lastMcpSyncAt?: string;
   mcpEnrichedCount?: number;
+  competitorTags?: string[];
+  competitorEvidence?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -557,6 +563,8 @@ export interface DiscoveredCandidate {
   linkedinUrl?: string;
   contactName?: string;
   contactTitle?: string;
+  competitorTags?: string[];
+  competitorEvidence?: string;
 }
 
 export interface DiscoverySourceStat {
@@ -597,6 +605,8 @@ export interface EvaluatedGateAudit {
   evaluationLayer: 'deterministic_prescreen' | 'ai_structured_audit';
   estimatedTicketUsd: number;
   estimatedHeadcount: number;
+  competitorTags?: string[];
+  competitorEvidence?: string;
   modelMeta: ModelExecutionMeta;
 }
 
@@ -673,6 +683,11 @@ export interface AiHealthStatus {
     getleads: boolean;
     hunter: boolean;
   };
+  enrichmentServerSecrets?: {
+    tinyfish: boolean;
+    getleads: boolean;
+    hunter: boolean;
+  };
 }
 
 export interface UrlFilterState {
@@ -715,6 +730,26 @@ export interface AiScopeSuggestionRule {
   reason: string;
 }
 
+export interface AiScopeSuggestionMcpConnector {
+  catalogId: string;
+  name: string;
+  provider: string;
+  description: string;
+  endpointUrl: string;
+  docsUrl: string;
+  transport: McpTransportType;
+  authType: McpAuthType;
+  authHeaderName: string;
+  perspective: McpPerspective;
+  category: string;
+  lifecycleStages: LeadLifecycleStage[];
+  growthOutcomes: string[];
+  defaultToolName: string;
+  autoRunOnEnrich: boolean;
+  reason: string;
+  isCustom?: boolean;
+}
+
 export interface AiScopeBlueprint {
   name: string;
   description: string;
@@ -732,6 +767,7 @@ export interface AiScopeBlueprint {
   recommendedBuiltinSources: AiScopeSuggestionBuiltinSource[];
   suggestedSourceUrls: AiScopeSuggestionCustomSource[];
   suggestedRules: AiScopeSuggestionRule[];
+  suggestedMcpConnectors?: AiScopeSuggestionMcpConnector[];
   summaryRationale: string;
   droppedBrokenUrlsCount?: number;
   modelMeta: ModelExecutionMeta;
@@ -748,6 +784,7 @@ export interface DiscoveryScopeContext {
   enableSearchGrounding?: boolean;
   dailyEmailTarget?: number;
   targetAudiences?: string[];
+  competitors?: string[];
   icpSummaries?: string[];
   exclusionSummaries?: string[];
 }
@@ -814,6 +851,7 @@ export interface ScopeImprovementFieldUpdates {
   autoEnrichTier1And2?: boolean;
   enableSearchGrounding?: boolean;
   enabledSources?: string[];
+  competitors?: string[];
 }
 
 export interface ScopeImprovementRuleUpdate {
@@ -992,7 +1030,8 @@ export type AssistantTabId =
   | 'audit-trail'
   | 'rules'
   | 'ai-settings'
-  | 'admin-access';
+  | 'admin-access'
+  | 'tech-logs';
 
 export type AssistantActionType =
   | 'navigate'
@@ -1059,6 +1098,7 @@ export interface AssistantScopeContext {
     enableSearchGrounding: boolean;
     dailyEmailTarget?: number;
     targetAudiences: string[];
+    competitors?: string[];
     enabledSources: string[];
     evaluatorPromptContext: string;
   } | null;
@@ -1137,3 +1177,98 @@ export interface WorkspaceCodeApplyResponse {
   updatedSnippet?: string;
 }
 
+export type TechLogLevel = 'info' | 'warn' | 'error';
+
+export type TechLogSubsystem =
+  | 'ai'
+  | 'api'
+  | 'bot'
+  | 'crawler'
+  | 'service'
+  | 'mcp'
+  | 'database'
+  | 'auth'
+  | 'export';
+
+export interface TechLogEntry {
+  id: string;
+  timestamp: string;
+  level: TechLogLevel;
+  subsystem: TechLogSubsystem | string;
+  message: string;
+  runId?: string;
+  scopeId?: string;
+  leadId?: string;
+  domain?: string;
+  actorEmail?: string;
+  provider?: string;
+  model?: string;
+  targetUrl?: string;
+  method?: string;
+  path?: string;
+  status?: number;
+  durationMs?: number;
+  details?: string;
+  stack?: string;
+}
+
+export interface TechLogsResponse {
+  ok: boolean;
+  logs: TechLogEntry[];
+  totalBuffered: number;
+  runtime: {
+    uptimeSeconds: number;
+    nodeVersion: string;
+    memoryRssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    platform: string;
+  };
+}
+
+export type AppVersionChangeCategory =
+  | 'scope'
+  | 'rule'
+  | 'gate_rule'
+  | 'source'
+  | 'custom_source'
+  | 'access_grant'
+  | 'access_control'
+  | 'ai_policy'
+  | 'mcp'
+  | 'mcp_connector'
+  | 'database_sync'
+  | 'system';
+
+export type AppVersionChangeAction = 'create' | 'update' | 'delete' | 'sync' | 'config';
+
+export interface AppVersionChangeRecord {
+  changeId: string;
+  appVersion: string;
+  actorUid: string;
+  actorEmail: string;
+  actorRole: string;
+  category: AppVersionChangeCategory;
+  action: AppVersionChangeAction;
+  targetId: string;
+  targetName: string;
+  scopeId?: string;
+  summary: string;
+  beforeJson: string;
+  afterJson: string;
+  createdAt?: unknown;
+}
+
+export interface DatabaseSyncReport {
+  syncedAt: string;
+  durationMs: number;
+  scopesCount: number;
+  gateRulesCount: number;
+  customSourcesCount: number;
+  leadsCount: number;
+  contactsCount: number;
+  pipelineRunsCount: number;
+  mcpConnectorsCount: number;
+  accessGrantsCount: number;
+  repairedLeadsCount: number;
+}

@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { BUILTIN_DISCOVERY_SOURCES } from '../shared/catalog.ts';
 import type {
   ScopeImprovementFieldUpdates,
   ScopeImprovementPlan,
@@ -44,6 +45,7 @@ const FIELD_LABELS: Record<FieldKey, string> = {
   targetDomain: 'Target Verticals / Domain',
   evaluatorPromptContext: 'AI Evaluator Guidance',
   targetAudiences: 'Target Audience Categories',
+  competitors: 'Tracked Competitors',
   dailyEmailTarget: 'Daily Email Target',
   status: 'Scope Status',
   maxLeadsPerRun: 'Leads / Run Batch Size',
@@ -53,8 +55,15 @@ const FIELD_LABELS: Record<FieldKey, string> = {
   enabledSources: 'Built-in Directory Sources',
 };
 
+const BUILTIN_NAME_BY_ID = new Map(BUILTIN_DISCOVERY_SOURCES.map((s) => [s.id, s.name]));
+
 function formatFieldValue(key: FieldKey, value: unknown): string {
-  if (Array.isArray(value)) return value.join(', ');
+  if (Array.isArray(value)) {
+    if (key === 'enabledSources') {
+      return value.map((id) => BUILTIN_NAME_BY_ID.get(String(id)) || String(id)).join(', ');
+    }
+    return value.join(', ');
+  }
   if (typeof value === 'boolean') return value ? 'Enabled (ON)' : 'Disabled (OFF)';
   return String(value ?? '');
 }
@@ -94,11 +103,13 @@ export function ScopeQualityPanel({
   const [enabledAddRuleIdx, setEnabledAddRuleIdx] = useState<Record<number, boolean>>({});
   const [enabledUpdateRuleIdx, setEnabledUpdateRuleIdx] = useState<Record<number, boolean>>({});
 
-  // Sync checked recommendations when the audit report updates
+  // Sync checked recommendations when the audit report updates (never mid-apply)
   useEffect(() => {
     setSelectedFixIndices(report.recommendedFixes.map((_, idx) => idx));
-    setProposedPlan(null);
-    setImproveError('');
+    if (!applyingPlan) {
+      setProposedPlan(null);
+      setImproveError('');
+    }
   }, [fixesKey]);
 
   const initializePlanSelections = (plan: ScopeImprovementPlan) => {

@@ -22,13 +22,25 @@ import {
   type GranularRightKey,
   reconcileAccessGrant,
 } from '../shared/accessControl.ts';
+import {
+  mergeCompetitorTags,
+  normalizeCompetitorsList,
+} from '../shared/competitors.ts';
+import {
+  buildSanitizedRunAuditEntryPayload,
+  clampUnicodeStr,
+} from '../shared/firestoreSanitizers.ts';
 import type {
   AccessGrantRecord,
   AccessGrantRole,
+  AppVersionChangeAction,
+  AppVersionChangeCategory,
+  AppVersionChangeRecord,
   CrawledPageData,
   CrawlEvidenceRecord,
   CustomSourceRecord,
   DailyConfigRecord,
+  DatabaseSyncReport,
   DiscoveredCandidate,
   EffectivePermissions,
   EnrichmentBundle,
@@ -47,9 +59,12 @@ import type {
   PipelineRunRecord,
   RunAuditEntryRecord,
   ScopeTemplateKey,
+  TechLogEntry,
   UserType,
 } from '../shared/types.ts';
-import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+
+export const APP_VERSION = '2.1.0';
 
 export const BOOTSTRAP_ADMIN_EMAILS = [
   'adashutosh@gmail.com',
@@ -87,33 +102,17 @@ export function parseEmailInputList(raw: string): { valid: string[]; invalid: st
   return { valid, invalid };
 }
 
-const USER_TYPE_ORDER: readonly UserType[] = ['super_admin', 'tech', 'business'];
+const USER_TYPE_ORDER: readonly UserType[] = ['super_admin', 'business'];
 
 export function sanitizeAllowedUserTypes(
   raw: unknown,
   isSuperAdmin: boolean,
-  fallbackPrimary?: UserType,
+  _fallbackPrimary?: UserType,
 ): UserType[] {
   if (isSuperAdmin) {
-    return ['super_admin', 'tech', 'business'];
+    return ['super_admin', 'business'];
   }
-  const picked = new Set<UserType>();
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (item === 'tech' || item === 'business') {
-        picked.add(item);
-      }
-    }
-  }
-  if (picked.size === 0) {
-    if (fallbackPrimary === 'tech') {
-      picked.add('tech');
-      picked.add('business');
-    } else {
-      picked.add('business');
-    }
-  }
-  return USER_TYPE_ORDER.filter((t) => t !== 'super_admin' && picked.has(t));
+  return ['business'];
 }
 
 export function resolveAvailableUserTypes(
@@ -121,18 +120,13 @@ export function resolveAvailableUserTypes(
   isBootstrapAdmin = false,
 ): UserType[] {
   if (isBootstrapAdmin) {
-    return ['super_admin', 'tech', 'business'];
+    return ['super_admin', 'business'];
   }
   if (!grant || !grant.isActive) {
     return ['business'];
   }
   const isSuperAdmin = grant.role === 'admin' && Boolean(grant.allScopes);
-  const primary: UserType = isSuperAdmin
-    ? 'super_admin'
-    : grant.userType === 'tech'
-      ? 'tech'
-      : 'business';
-  return sanitizeAllowedUserTypes(grant.allowedUserTypes, isSuperAdmin, primary);
+  return isSuperAdmin ? ['super_admin', 'business'] : ['business'];
 }
 
 export function computeEffectivePermissions(
@@ -180,7 +174,7 @@ export function computeEffectivePermissions(
       isBootstrapAdmin: true,
       userType: 'super_admin',
       baseUserType: 'super_admin',
-      availableUserTypes: ['super_admin', 'tech', 'business'],
+      availableUserTypes: ['super_admin', 'business'],
       canEditCode: true,
       allScopes: true,
       allowedScopeIds: [],
@@ -188,47 +182,39 @@ export function computeEffectivePermissions(
       canRun: true,
       canDownload: true,
       canCreateScope: true,
-      roleLabel: 'Super Admin',
+      roleLabel: 'Super Admin · Full Access',
       grant,
     };
   }
 
   if (grant && grant.isActive) {
-    // Only Super Admin (role === 'admin' && allScopes) is permitted to hold All Scopes rights.
-    // All non-admin roles (viewer, operator) are strictly scoped to allowedScopeIds.
+    // Only Super Admin (role === 'admin' && allScopes) holds All Scopes & Admin/Tech-Logs rights.
+    // Non-super-admin users hold Business View with either Full Access or Read-Only Access.
     const allScopes = grant.role === 'admin' && Boolean(grant.allScopes);
     const allowedScopeIds = Array.isArray(grant.allowedScopeIds)
       ? grant.allowedScopeIds.filter(Boolean)
       : [];
     const isSuperAdmin = grant.role === 'admin' && allScopes;
-    const isScopeAdmin =
-      isSuperAdmin || (grant.role === 'admin' && !allScopes && allowedScopeIds.length > 0);
-    const adminScopeIds = isSuperAdmin ? [] : isScopeAdmin ? allowedScopeIds : [];
     const availableUserTypes = resolveAvailableUserTypes(grant, false);
-    const userType: UserType = isSuperAdmin
-      ? 'super_admin'
-      : availableUserTypes.includes('tech') &&
-          (grant.userType === 'tech' || !availableUserTypes.includes('business'))
-        ? 'tech'
-        : 'business';
-    const canEditCode = isSuperAdmin || userType === 'tech';
-    const canView = isScopeAdmin || Boolean(grant.canView);
-    const canRun = isScopeAdmin || Boolean(grant.canRun);
-    const canDownload = isScopeAdmin || Boolean(grant.canDownload);
-    const hasAccess =
+    const userType: UserType = isSuperAdmin ? 'super_admin' : 'business';
+    const isFullAccess =
       isSuperAdmin ||
-      isScopeAdmin ||
-      (canView && (allScopes || allowedScopeIds.length > 0));
-    const scopeCapability = isScopeAdmin
-      ? 'Scope Admin'
-      : canRun
-        ? 'Operator'
-        : 'Viewer';
+      grant.role === 'admin' ||
+      grant.role === 'operator' ||
+      Boolean(grant.canRun);
+    const isScopeAdmin = isSuperAdmin || isFullAccess;
+    const adminScopeIds = isSuperAdmin ? [] : isFullAccess ? allowedScopeIds : [];
+    const canEditCode = isSuperAdmin;
+    const canView = isFullAccess || Boolean(grant.canView);
+    const canRun = isFullAccess;
+    const canDownload = isSuperAdmin || (isFullAccess && grant.canDownload !== false);
+    const hasAccess =
+      isSuperAdmin || (canView && (allScopes || allowedScopeIds.length > 0 || isFullAccess));
     const roleLabel = isSuperAdmin
-      ? 'Super Admin'
-      : userType === 'tech'
-        ? `Tech User · ${scopeCapability}`
-        : `Business User · ${scopeCapability}`;
+      ? 'Super Admin · Full Access'
+      : isFullAccess
+        ? 'Business View · Full Access'
+        : 'Business View · Read-Only';
 
     return {
       loading: false,
@@ -247,7 +233,7 @@ export function computeEffectivePermissions(
       canView,
       canRun,
       canDownload,
-      canCreateScope: hasAccess,
+      canCreateScope: isSuperAdmin || isFullAccess,
       roleLabel,
       grant,
     };
@@ -277,54 +263,40 @@ export function computeEffectivePermissions(
 }
 
 /**
- * Applies a user's selected active working persona strictly within their permitted
- * `availableUserTypes`. This ONLY allows stepping down privileges (e.g. Super Admin
- * working as Tech User or Business User, or Tech+Business User working as Business User)
- * and NEVER escalates permissions beyond `base`.
+ * Applies a Super Admin's selected working view strictly within their permitted
+ * `availableUserTypes` ('super_admin' | 'business'). Legacy 'tech' normalizes to 'business'.
+ * Stepping down to 'business' hides Super Admin / Technical Logs / Code Edit panels.
  */
 export function applyActiveUserTypeOverride(
   base: EffectivePermissions,
   requested: UserType | null | undefined,
 ): EffectivePermissions {
-  if (!base.hasAccess || !requested || !base.availableUserTypes.includes(requested)) {
+  const normalizedReq: UserType | undefined =
+    requested === 'tech' ? 'business' : requested || undefined;
+  if (!base.hasAccess || !normalizedReq || !base.availableUserTypes.includes(normalizedReq)) {
     return base;
   }
-  if (requested === base.baseUserType) {
+  if (normalizedReq === base.baseUserType) {
     return base;
   }
-  if (requested === 'super_admin') {
-    // Only possible if base.availableUserTypes includes 'super_admin' (i.e. base.isSuperAdmin === true)
+  if (normalizedReq === 'super_admin') {
     return base;
   }
 
-  const scopeCapability = base.isScopeAdmin
-    ? 'Scope Admin'
-    : base.canRun
-      ? 'Operator'
-      : 'Viewer';
-
-  if (requested === 'tech') {
-    return {
-      ...base,
-      userType: 'tech',
-      isAdmin: false,
-      isSuperAdmin: false,
-      canEditCode: true,
-      roleLabel: base.isSuperAdmin ? 'Tech User (Switched)' : `Tech User · ${scopeCapability}`,
-    };
-  }
-
-  // requested === 'business'
+  // requested === 'business': retain operational full-access scope capabilities while stepping down global admin & technical logs
   return {
     ...base,
     userType: 'business',
     isAdmin: false,
     isSuperAdmin: false,
     canEditCode: false,
-    roleLabel:
-      base.isSuperAdmin || base.baseUserType === 'tech'
-        ? 'Business User (Switched)'
-        : `Business User · ${scopeCapability}`,
+    isScopeAdmin: true,
+    adminScopeIds: base.allScopes ? [] : base.allowedScopeIds,
+    canView: true,
+    canRun: true,
+    canDownload: true,
+    canCreateScope: true,
+    roleLabel: base.isSuperAdmin ? 'Business View (Switched)' : 'Business View · Full Access',
   };
 }
 
@@ -334,9 +306,10 @@ export function canAdminScope(
   ownedScopeIds?: ReadonlySet<string>,
 ): boolean {
   if (perms.isAdmin) return true;
+  if (!perms.canRun) return false;
   if (perms.isScopeAdmin && perms.allScopes) return true;
   if (scopeId && perms.isScopeAdmin && perms.adminScopeIds.includes(scopeId)) return true;
-  return Boolean(perms.hasAccess && scopeId && ownedScopeIds?.has(scopeId));
+  return Boolean(perms.hasAccess && perms.canRun && scopeId && ownedScopeIds?.has(scopeId));
 }
 
 export function canRunScopeForUser(
@@ -344,8 +317,11 @@ export function canRunScopeForUser(
   scopeId: string | undefined | null,
   ownedScopeIds?: ReadonlySet<string>,
 ): boolean {
-  if (perms.isAdmin || perms.canRun) return true;
-  return Boolean(perms.hasAccess && scopeId && ownedScopeIds?.has(scopeId));
+  if (perms.isAdmin) return true;
+  if (!perms.canRun) return false;
+  if (perms.allScopes) return true;
+  if (scopeId && perms.allowedScopeIds.includes(scopeId)) return true;
+  return Boolean(perms.hasAccess && perms.canRun && scopeId && ownedScopeIds?.has(scopeId));
 }
 
 export function sanitizeId(raw: string, prefix = 'id'): string {
@@ -384,7 +360,7 @@ export function formatShortDateTime(value: unknown): string {
 }
 
 function clampStr(v: unknown, max: number): string {
-  return String(v ?? '').trim().slice(0, max);
+  return clampUnicodeStr(v, max);
 }
 
 function clampStrList(arr: unknown, maxItems: number, maxItemLen = 280): string[] {
@@ -636,6 +612,15 @@ export async function saveAccessGrant(params: {
         notes: reconciled.notes,
         ...actorFields,
       });
+      await recordAppVersionChange({
+        category: 'access_control',
+        action: 'update',
+        targetId: emailId,
+        targetName: reconciled.displayName || emailId,
+        summary: `Updated access for ${emailId}: ${reconciled.userType} (${reconciled.role})`,
+        beforeObj: existingGrant,
+        afterObj: reconciled,
+      });
       return { emailId, mode: 'updated' };
     } else {
       await setDoc(ref, {
@@ -654,6 +639,14 @@ export async function saveAccessGrant(params: {
         notes: reconciled.notes,
         ...actorFields,
         createdAt: serverTimestamp(),
+      });
+      await recordAppVersionChange({
+        category: 'access_control',
+        action: 'create',
+        targetId: emailId,
+        targetName: reconciled.displayName || emailId,
+        summary: `Granted access to ${emailId}: ${reconciled.userType} (${reconciled.role})`,
+        afterObj: reconciled,
       });
       return { emailId, mode: 'created' };
     }
@@ -764,6 +757,15 @@ export async function updateAccessGrant(
       grantedByUid: clampStr(actor.uid, 128),
       updatedAt: serverTimestamp(),
     });
+    await recordAppVersionChange({
+      category: 'access_control',
+      action: 'update',
+      targetId: norm,
+      targetName: reconciled.displayName || norm,
+      summary: `Updated access for ${norm}: ${reconciled.userType} (${reconciled.role})`,
+      beforeObj: existingGrant,
+      afterObj: reconciled,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -773,6 +775,13 @@ export async function deleteAccessGrant(emailId: string): Promise<void> {
   const norm = normalizeEmailId(emailId);
   try {
     await deleteDoc(doc(db, 'accessGrants', norm));
+    await recordAppVersionChange({
+      category: 'access_control',
+      action: 'delete',
+      targetId: norm,
+      targetName: norm,
+      summary: `Revoked and deleted access grant for ${norm}`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `accessGrants/${norm}`);
   }
@@ -785,17 +794,63 @@ export async function updateDailyConfig(
   >,
 ): Promise<void> {
   const path = `dailyConfigs/${uid}`;
-  try {
-    await setDoc(
-      doc(db, 'dailyConfigs', uid),
-      {
-        configId: uid,
-        ownerId: uid,
-        ...updates,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true },
+  const clean: Record<string, unknown> = {
+    configId: uid,
+    ownerId: uid,
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.activeScopeId !== undefined) {
+    clean.activeScopeId = clampStr(updates.activeScopeId, 128);
+  }
+  if (updates.aiMode !== undefined && VALID_AI_MODES.has(updates.aiMode)) {
+    clean.aiMode = updates.aiMode;
+  }
+  if (updates.defaultSystemModel !== undefined) {
+    const m = clampStr(updates.defaultSystemModel, 120);
+    if (m) clean.defaultSystemModel = m;
+  }
+  if (updates.fallbackEnabled !== undefined) {
+    clean.fallbackEnabled = Boolean(updates.fallbackEnabled);
+  }
+  if (
+    updates.fallbackProvider !== undefined &&
+    (updates.fallbackProvider === 'gemini' || updates.fallbackProvider === 'claude')
+  ) {
+    clean.fallbackProvider = updates.fallbackProvider;
+  }
+  if (updates.fallbackModel !== undefined) {
+    const m = clampStr(updates.fallbackModel, 120);
+    if (m) clean.fallbackModel = m;
+  }
+  if (updates.defaultMaxLeadsPerSource !== undefined) {
+    clean.defaultMaxLeadsPerSource = Math.min(
+      250,
+      Math.max(1, Math.round(Number(updates.defaultMaxLeadsPerSource) || 100)),
     );
+  }
+  if (updates.defaultConcurrency !== undefined) {
+    clean.defaultConcurrency = Math.min(
+      5,
+      Math.max(1, Math.round(Number(updates.defaultConcurrency) || 5)),
+    );
+  }
+  if (updates.enableSearchGrounding !== undefined) {
+    clean.enableSearchGrounding = Boolean(updates.enableSearchGrounding);
+  }
+  if (updates.autoEnrichTier1And2 !== undefined) {
+    clean.autoEnrichTier1And2 = Boolean(updates.autoEnrichTier1And2);
+  }
+
+  try {
+    await setDoc(doc(db, 'dailyConfigs', uid), clean, { merge: true });
+    await recordAppVersionChange({
+      category: 'ai_policy',
+      action: 'update',
+      targetId: uid,
+      targetName: 'Workspace AI & Runtime Policy',
+      summary: `Updated AI/runtime configuration (${Object.keys(updates).join(', ')})`,
+      afterObj: updates,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -810,6 +865,7 @@ export async function createHarvestScopeWithResources(params: {
   >;
 }): Promise<string> {
   const scopeId = randomId('scope');
+  const competitorsList = normalizeCompetitorsList(params.scope.competitors);
   const scopeDoc = {
     scopeId,
     ownerId: params.ownerId,
@@ -832,6 +888,7 @@ export async function createHarvestScopeWithResources(params: {
       Math.max(1, Math.round(params.scope.dailyEmailTarget || 50)),
     ),
     targetAudiences: clampStrList(params.scope.targetAudiences, 20, 80),
+    competitors: competitorsList,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -839,8 +896,8 @@ export async function createHarvestScopeWithResources(params: {
   try {
     await setDoc(doc(db, 'harvestScopes', scopeId), scopeDoc);
 
-    // Chunk rule and custom source writes so non-bootstrap admins stay within Firestore's rules read budget
-    const ruleChunkSize = 5;
+    // Chunk rule and custom source writes in pairs so non-bootstrap Business Users stay well within Firestore's rules read budget
+    const ruleChunkSize = 2;
     for (let i = 0; i < params.rules.length; i += ruleChunkSize) {
       const chunk = params.rules.slice(i, i + ruleChunkSize);
       const batch = writeBatch(db);
@@ -893,6 +950,22 @@ export async function createHarvestScopeWithResources(params: {
       await batch.commit();
     }
 
+    await recordAppVersionChange({
+      category: 'scope',
+      action: 'create',
+      targetId: scopeId,
+      targetName: scopeDoc.name,
+      scopeId,
+      summary: `Created scope "${scopeDoc.name}" (${params.rules.length} rules, ${params.customSources.length} custom sources, ${competitorsList.length} competitors)`,
+      afterObj: {
+        name: scopeDoc.name,
+        targetDomain: scopeDoc.targetDomain,
+        competitors: competitorsList,
+        rulesCount: params.rules.length,
+        customSourcesCount: params.customSources.length,
+      },
+    });
+
     return scopeId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `harvestScopes/${scopeId}`);
@@ -907,10 +980,16 @@ export async function updateHarvestScope(
 ): Promise<void> {
   const path = `harvestScopes/${scopeId}`;
   const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
-  if (updates.name !== undefined) clean.name = clampStr(updates.name, 160);
+  if (updates.name !== undefined) {
+    clean.name = clampStr(updates.name, 160) || 'Untitled Scope';
+  }
   if (updates.description !== undefined) clean.description = clampStr(updates.description, 1000);
-  if (updates.targetDomain !== undefined) clean.targetDomain = clampStr(updates.targetDomain, 240);
-  if (updates.entityLabel !== undefined) clean.entityLabel = clampStr(updates.entityLabel, 80);
+  if (updates.targetDomain !== undefined) {
+    clean.targetDomain = clampStr(updates.targetDomain, 240) || 'B2B Organizations';
+  }
+  if (updates.entityLabel !== undefined) {
+    clean.entityLabel = clampStr(updates.entityLabel, 80) || 'Organization';
+  }
   if (updates.status !== undefined) clean.status = updates.status;
   if (updates.defaultPurposeCode !== undefined)
     clean.defaultPurposeCode = clampStr(updates.defaultPurposeCode, 40);
@@ -934,9 +1013,20 @@ export async function updateHarvestScope(
     );
   if (updates.targetAudiences !== undefined)
     clean.targetAudiences = clampStrList(updates.targetAudiences, 20, 80);
+  if (updates.competitors !== undefined)
+    clean.competitors = normalizeCompetitorsList(updates.competitors);
 
   try {
     await updateDoc(doc(db, 'harvestScopes', scopeId), clean);
+    await recordAppVersionChange({
+      category: 'scope',
+      action: 'update',
+      targetId: scopeId,
+      targetName: String(updates.name || scopeId),
+      scopeId,
+      summary: `Updated scope ${scopeId} fields: ${Object.keys(updates).join(', ')}`,
+      afterObj: updates,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -945,6 +1035,14 @@ export async function updateHarvestScope(
 export async function deleteHarvestScope(scopeId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'harvestScopes', scopeId));
+    await recordAppVersionChange({
+      category: 'scope',
+      action: 'delete',
+      targetId: scopeId,
+      targetName: scopeId,
+      scopeId,
+      summary: `Deleted scope ${scopeId}`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `harvestScopes/${scopeId}`);
   }
@@ -991,6 +1089,15 @@ export async function saveGateRule(
         updatedAt: serverTimestamp(),
       });
     }
+    await recordAppVersionChange({
+      category: 'gate_rule',
+      action: isUpdate ? 'update' : 'create',
+      targetId: ruleId,
+      targetName: `${rule.code}: ${rule.name}`,
+      scopeId: rule.scopeId,
+      summary: `${isUpdate ? 'Updated' : 'Created'} ${rule.category} rule ${rule.code} (${rule.name})`,
+      afterObj: rule,
+    });
     return ruleId;
   } catch (err) {
     handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
@@ -1009,6 +1116,14 @@ export async function deleteGateRule(rule: GateRuleRecord): Promise<void> {
     } else {
       await deleteDoc(doc(db, 'gateRules', rule.ruleId));
     }
+    await recordAppVersionChange({
+      category: 'gate_rule',
+      action: 'delete',
+      targetId: rule.ruleId,
+      targetName: `${rule.code}: ${rule.name}`,
+      scopeId: rule.scopeId,
+      summary: `Removed ${rule.category} rule ${rule.code} (${rule.name})`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -1103,6 +1218,15 @@ export async function saveCustomSource(
         updatedAt: serverTimestamp(),
       });
     }
+    await recordAppVersionChange({
+      category: 'custom_source',
+      action: isUpdate ? 'update' : 'create',
+      targetId: sourceId,
+      targetName: source.name,
+      scopeId: source.scopeId,
+      summary: `${isUpdate ? 'Updated' : 'Created'} custom source "${source.name}" (${source.accessPattern})`,
+      afterObj: source,
+    });
     return sourceId;
   } catch (err) {
     handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
@@ -1112,10 +1236,37 @@ export async function saveCustomSource(
 export async function deleteCustomSource(sourceId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'customSources', sourceId));
+    await recordAppVersionChange({
+      category: 'custom_source',
+      action: 'delete',
+      targetId: sourceId,
+      targetName: sourceId,
+      summary: `Deleted custom source ${sourceId}`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `customSources/${sourceId}`);
   }
 }
+
+const VALID_TRIGGER_MODES = new Set<PipelineRunRecord['triggerMode']>([
+  'daily_batch',
+  'source_harvest',
+  'manual_domains',
+  'single_reenrich',
+  'stage_run',
+  'uploaded_stage2',
+]);
+const VALID_AI_MODES = new Set<PipelineRunRecord['aiMode']>([
+  'lite_hybrid',
+  'lite_full',
+  'hydrogen_deep',
+]);
+const VALID_RUN_STATUSES = new Set<PipelineRunRecord['status']>([
+  'running',
+  'completed',
+  'failed',
+  'aborted',
+]);
 
 export async function createPipelineRunRecord(params: {
   runId: string;
@@ -1127,15 +1278,23 @@ export async function createPipelineRunRecord(params: {
   primaryModel: string;
 }): Promise<void> {
   const path = `pipelineRuns/${params.runId}`;
+  const safeTriggerMode: PipelineRunRecord['triggerMode'] = VALID_TRIGGER_MODES.has(
+    params.triggerMode,
+  )
+    ? params.triggerMode
+    : 'daily_batch';
+  const safeAiMode: PipelineRunRecord['aiMode'] = VALID_AI_MODES.has(params.aiMode)
+    ? params.aiMode
+    : 'lite_hybrid';
   try {
     await setDoc(doc(db, 'pipelineRuns', params.runId), {
       runId: params.runId,
       ownerId: params.ownerId,
       scopeId: params.scopeId,
-      scopeName: clampStr(params.scopeName, 160),
-      triggerMode: params.triggerMode,
+      scopeName: clampStr(params.scopeName, 160) || 'Harvest Scope',
+      triggerMode: safeTriggerMode,
       status: 'running',
-      aiMode: params.aiMode,
+      aiMode: safeAiMode,
       discoveredCount: 0,
       dedupedCount: 0,
       crawledCount: 0,
@@ -1167,42 +1326,112 @@ export async function updatePipelineRunRecord(
   >,
 ): Promise<void> {
   const path = `pipelineRuns/${runId}`;
+  const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (updates.status !== undefined && VALID_RUN_STATUSES.has(updates.status)) {
+    clean.status = updates.status;
+  }
+  if (updates.discoveredCount !== undefined) {
+    clean.discoveredCount = safeNonNegInt(updates.discoveredCount, 0);
+  }
+  if (updates.dedupedCount !== undefined) {
+    clean.dedupedCount = safeNonNegInt(updates.dedupedCount, 0);
+  }
+  if (updates.crawledCount !== undefined) {
+    clean.crawledCount = safeNonNegInt(updates.crawledCount, 0);
+  }
+  if (updates.tier1Count !== undefined) {
+    clean.tier1Count = safeNonNegInt(updates.tier1Count, 0);
+  }
+  if (updates.tier2Count !== undefined) {
+    clean.tier2Count = safeNonNegInt(updates.tier2Count, 0);
+  }
+  if (updates.tier3Count !== undefined) {
+    clean.tier3Count = safeNonNegInt(updates.tier3Count, 0);
+  }
+  if (updates.tier4Count !== undefined) {
+    clean.tier4Count = safeNonNegInt(updates.tier4Count, 0);
+  }
+  if (updates.enrichedCount !== undefined) {
+    clean.enrichedCount = safeNonNegInt(updates.enrichedCount, 0);
+  }
+  if (updates.contactsFoundCount !== undefined) {
+    clean.contactsFoundCount = safeNonNegInt(updates.contactsFoundCount, 0);
+  }
+  if (updates.failedCount !== undefined) {
+    clean.failedCount = safeNonNegInt(updates.failedCount, 0);
+  }
+  if (updates.usedFallback !== undefined) {
+    clean.usedFallback = Boolean(updates.usedFallback);
+  }
+  if (updates.fallbackCount !== undefined) {
+    clean.fallbackCount = safeNonNegInt(updates.fallbackCount, 0);
+  }
+  if (updates.fallbackProvider !== undefined) {
+    clean.fallbackProvider = clampStr(updates.fallbackProvider, 40);
+  }
+  if (updates.fallbackModel !== undefined) {
+    clean.fallbackModel = clampStr(updates.fallbackModel, 120);
+  }
+  if (updates.modelNotice !== undefined) {
+    clean.modelNotice = clampStr(updates.modelNotice, 500);
+  }
+
   try {
-    await updateDoc(doc(db, 'pipelineRuns', runId), {
-      ...updates,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'pipelineRuns', runId), clean);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
+const VALID_QUALIFICATION_TIERS = new Set<EvaluatedGateAudit['qualificationTier']>([
+  'TIER_1_CLEAN',
+  'TIER_2_OVERCAP',
+  'TIER_3_REVIEW',
+  'TIER_4_FAIL',
+]);
+
+const VALID_EVALUATION_LAYERS = new Set<EvaluatedGateAudit['evaluationLayer']>([
+  'deterministic_prescreen',
+  'ai_structured_audit',
+]);
+
+const VALID_EMAIL_CONFIDENCES = new Set<LeadContactRecord['emailConfidence']>([
+  'verified',
+  'unverified',
+  'accept_all',
+  'no_match',
+  'no_mx',
+]);
+
+const VALID_LIFECYCLE_STAGES = new Set<LeadLifecycleStage>([
+  'NEW',
+  'ENRICHING',
+  'QUALIFIED',
+  'OUTREACH',
+  'ENGAGED',
+  'PROPOSAL',
+  'WON',
+  'NURTURE',
+  'DISQUALIFIED',
+]);
+
+export { buildSanitizedRunAuditEntryPayload };
+
 export async function logRunAuditEntry(
   entry: Omit<RunAuditEntryRecord, 'entryId' | 'createdAt'>,
 ): Promise<string> {
   const entryId = randomId('aud');
-  const path = `pipelineRuns/${entry.runId}/auditEntries/${entryId}`;
+  const payload = buildSanitizedRunAuditEntryPayload(entry, entryId, auth.currentUser?.uid);
+  if (!payload.ownerId || !payload.runId || !payload.scopeId) {
+    return entryId;
+  }
+  const path = `pipelineRuns/${payload.runId}/auditEntries/${payload.entryId}`;
   try {
-    await setDoc(doc(db, 'pipelineRuns', entry.runId, 'auditEntries', entryId), {
-      entryId,
-      ownerId: entry.ownerId,
-      runId: entry.runId,
-      scopeId: entry.scopeId,
-      sheetCategory: entry.sheetCategory,
-      outcome: entry.outcome,
-      phase: clampStr(entry.phase, 60),
-      leadId: clampStr(entry.leadId, 128),
-      domain: clampStr(entry.domain, 255),
-      companyName: clampStr(entry.companyName, 240),
-      badge: clampStr(entry.badge, 80),
-      summary: clampStr(entry.summary, 1000),
-      errorReason: clampStr(entry.errorReason, 1000),
-      metricsText: clampStr(entry.metricsText, 600),
-      usedFallback: Boolean(entry.usedFallback),
-      activeModel: clampStr(entry.activeModel, 120),
+    await setDoc(doc(db, 'pipelineRuns', payload.runId, 'auditEntries', payload.entryId), {
+      ...payload,
       createdAt: serverTimestamp(),
     });
-    return entryId;
+    return payload.entryId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
@@ -1218,6 +1447,8 @@ export async function upsertDiscoveredLead(params: {
   const leadRef = doc(db, 'leads', leadId);
   let existed = false;
   let prevSourceCount = 0;
+  let prevCompetitorTags: string[] = [];
+  let prevCompetitorEvidence = '';
 
   try {
     const snap = await getDoc(leadRef);
@@ -1225,6 +1456,8 @@ export async function upsertDiscoveredLead(params: {
       existed = true;
       const existing = snap.data() as LeadMasterRecord;
       prevSourceCount = existing.discoverySourceCount || 0;
+      prevCompetitorTags = Array.isArray(existing.competitorTags) ? existing.competitorTags : [];
+      prevCompetitorEvidence = existing.competitorEvidence || '';
     }
   } catch (err) {
     // A non-admin user may hit permission-denied on getDoc if this domain already exists in another unpermitted scope.
@@ -1237,8 +1470,17 @@ export async function upsertDiscoveredLead(params: {
 
   const uploadedEmail = clampStr(params.candidate.email || '', 200);
   const uploadedPhone = clampStr(params.candidate.phone || '', 60);
+  const mergedCompTags = mergeCompetitorTags(prevCompetitorTags, params.candidate.competitorTags);
+  const mergedCompEvidence = clampStr(
+    params.candidate.competitorEvidence || prevCompetitorEvidence,
+    500,
+  );
 
   try {
+    const safeDomain = clampStr(params.candidate.domain, 255);
+    if (!safeDomain) {
+      throw new Error('Discovered candidate is missing a valid domain.');
+    }
     if (existed) {
       const updatePayload: Record<string, unknown> = {
         lastRunId: params.runId,
@@ -1248,6 +1490,8 @@ export async function upsertDiscoveredLead(params: {
       if (uploadedEmail) updatePayload.primaryEmail = uploadedEmail;
       if (uploadedPhone) updatePayload.primaryPhone = uploadedPhone;
       if (params.candidate.city) updatePayload.city = clampStr(params.candidate.city, 120);
+      if (mergedCompTags.length > 0) updatePayload.competitorTags = mergedCompTags;
+      if (mergedCompEvidence) updatePayload.competitorEvidence = mergedCompEvidence;
       await updateDoc(leadRef, updatePayload);
     } else {
       await setDoc(leadRef, {
@@ -1255,8 +1499,8 @@ export async function upsertDiscoveredLead(params: {
         ownerId: params.ownerId,
         scopeId: params.scopeId,
         lastRunId: params.runId,
-        domain: clampStr(params.candidate.domain, 255),
-        companyName: clampStr(params.candidate.companyName, 240) || clampStr(params.candidate.domain, 240),
+        domain: safeDomain,
+        companyName: clampStr(params.candidate.companyName, 240) || safeDomain.slice(0, 240),
         city: clampStr(params.candidate.city, 120),
         country: clampStr(params.candidate.country || 'India', 80),
         pipelineStatus: 'DISCOVERED',
@@ -1282,6 +1526,8 @@ export async function upsertDiscoveredLead(params: {
         annualTurnover: '',
         forumSourcesCount: 0,
         summary: '',
+        ...(mergedCompTags.length > 0 ? { competitorTags: mergedCompTags } : {}),
+        ...(mergedCompEvidence ? { competitorEvidence: mergedCompEvidence } : {}),
         usedFallback: false,
         activeProvider: '',
         activeModel: '',
@@ -1296,8 +1542,8 @@ export async function upsertDiscoveredLead(params: {
       sourceRecordId,
       ownerId: params.ownerId,
       leadId,
-      sourceId: clampStr(params.candidate.sourceId, 128),
-      sourceName: clampStr(params.candidate.sourceName, 200),
+      sourceId: clampStr(params.candidate.sourceId, 128) || 'discovery_source',
+      sourceName: clampStr(params.candidate.sourceName, 200) || 'Discovery Source',
       sourceCategory: clampStr(params.candidate.sourceCategory, 80),
       sourceUrl: clampStr(params.candidate.sourceUrl, 1000),
       rawCardPayload: clampStr(params.candidate.rawCardPayload, 4000),
@@ -1376,6 +1622,17 @@ export async function persistGateAudit(params: {
   const a = params.audit;
   const safeTicket = safeNonNegNumber(a.estimatedTicketUsd, 0);
   const safeHeadcount = safeNonNegInt(a.estimatedHeadcount, 0, 500_000);
+  const safeTier: EvaluatedGateAudit['qualificationTier'] = VALID_QUALIFICATION_TIERS.has(
+    a.qualificationTier,
+  )
+    ? a.qualificationTier
+    : 'TIER_3_REVIEW';
+  const safeLayer: EvaluatedGateAudit['evaluationLayer'] = VALID_EVALUATION_LAYERS.has(
+    a.evaluationLayer,
+  )
+    ? a.evaluationLayer
+    : 'ai_structured_audit';
+  const safeMatchedSignals = clampStrList(a.matchedSignals, 30, 40);
 
   batch.set(doc(db, 'leads', params.leadId, 'gateAudits', auditId), {
     auditId,
@@ -1383,7 +1640,7 @@ export async function persistGateAudit(params: {
     leadId: params.leadId,
     scopeId: params.scopeId,
     runId: params.runId,
-    qualificationTier: a.qualificationTier,
+    qualificationTier: safeTier,
     icpSegment: clampStr(a.icpSegment, 80),
     isExcluded: Boolean(a.isExcluded),
     isQualified: Boolean(a.isQualified),
@@ -1395,38 +1652,44 @@ export async function persistGateAudit(params: {
     g6Pass: Boolean(a.g6Pass),
     g7Pass: Boolean(a.g7Pass),
     triggeredExclusions: clampStrList(a.triggeredExclusions, 30, 40),
-    matchedSignals: clampStrList(a.matchedSignals, 30, 40),
+    matchedSignals: safeMatchedSignals,
     citations: clampStrList(a.citations, 30, 320),
     rationale: clampStr(a.rationale, 2000),
-    evaluationLayer: a.evaluationLayer,
+    evaluationLayer: safeLayer,
     estimatedTicketUsd: safeTicket,
     estimatedHeadcount: safeHeadcount,
-    usedFallback: Boolean(a.modelMeta.usedFallback),
-    primaryModel: clampStr(a.modelMeta.primaryModel, 120),
-    activeProvider: clampStr(a.modelMeta.activeProvider, 40),
-    activeModel: clampStr(a.modelMeta.activeModel, 120),
-    modelNotice: clampStr(a.modelMeta.transparencySummary, 500),
+    usedFallback: Boolean(a.modelMeta?.usedFallback),
+    primaryModel: clampStr(a.modelMeta?.primaryModel, 120),
+    activeProvider: clampStr(a.modelMeta?.activeProvider, 40),
+    activeModel: clampStr(a.modelMeta?.activeModel, 120),
+    modelNotice: clampStr(a.modelMeta?.transparencySummary, 500),
     createdAt: serverTimestamp(),
   });
 
-  batch.update(doc(db, 'leads', params.leadId), {
+  const auditCompTags = mergeCompetitorTags(a.competitorTags);
+  const auditCompEvidence = clampStr(a.competitorEvidence || '', 500);
+  const leadUpdatePayload: Record<string, unknown> = {
     lastRunId: params.runId,
     pipelineStatus: 'AUDITED',
-    qualificationTier: a.qualificationTier,
+    qualificationTier: safeTier,
     icpSegment: clampStr(a.icpSegment, 80),
     isExcluded: Boolean(a.isExcluded),
     isQualified: Boolean(a.isQualified),
     triggeredExclusions: clampStrList(a.triggeredExclusions, 30, 40),
-    matchedSignalsCount: Math.min(50, a.matchedSignals.length),
+    matchedSignalsCount: Math.min(50, safeMatchedSignals.length),
     estimatedTicketUsd: safeTicket,
     estimatedHeadcount: safeHeadcount,
     summary: clampStr(a.rationale, 1500),
-    usedFallback: Boolean(a.modelMeta.usedFallback),
-    activeProvider: clampStr(a.modelMeta.activeProvider, 40),
-    activeModel: clampStr(a.modelMeta.activeModel, 120),
-    modelNotice: clampStr(a.modelMeta.transparencySummary, 500),
+    usedFallback: Boolean(a.modelMeta?.usedFallback),
+    activeProvider: clampStr(a.modelMeta?.activeProvider, 40),
+    activeModel: clampStr(a.modelMeta?.activeModel, 120),
+    modelNotice: clampStr(a.modelMeta?.transparencySummary, 500),
     updatedAt: serverTimestamp(),
-  });
+  };
+  if (auditCompTags.length > 0) leadUpdatePayload.competitorTags = auditCompTags;
+  if (auditCompEvidence) leadUpdatePayload.competitorEvidence = auditCompEvidence;
+
+  batch.update(doc(db, 'leads', params.leadId), leadUpdatePayload);
 
   try {
     await batch.commit();
@@ -1556,7 +1819,11 @@ export async function persistEnrichmentAndContacts(params: {
           din: clampStr(c.din, 40),
           email: clampStr(c.email, 200),
           phone: clampStr(c.phone || '', 60),
-          emailConfidence: c.emailConfidence,
+          emailConfidence: VALID_EMAIL_CONFIDENCES.has(c.emailConfidence)
+            ? c.emailConfidence
+            : c.email
+              ? 'unverified'
+              : 'no_match',
           mxValid: Boolean(c.mxValid),
           linkedinUrl: clampStr(c.linkedinUrl, 500),
           sourceNote: clampStr(c.sourceNote, 300),
@@ -1665,7 +1932,7 @@ export async function fetchAllContactsForWorkspace(params: {
 }): Promise<LeadContactRecord[]> {
   if (params.isAdmin) {
     try {
-      const q = query(collectionGroup(db, 'contacts'), limit(600));
+      const q = query(collectionGroup(db, 'contacts'), limit(5000));
       const snap = await getDocs(q);
       return snap.docs
         .map((d) => d.data() as LeadContactRecord)
@@ -1679,19 +1946,20 @@ export async function fetchAllContactsForWorkspace(params: {
     }
   }
 
-  // Load contacts directly from permitted leads (works reliably for all scoped and all-scope team users)
-  const leadsWithContacts = params.visibleLeads
-    .filter((l) => l.contactsCount > 0 || l.pipelineStatus === 'ENRICHED')
-    .slice(0, 120);
+  // Load contacts directly from permitted leads without truncation for admins
+  const leadsWithContactsAll = params.visibleLeads.filter(
+    (l) => l.contactsCount > 0 || l.pipelineStatus === 'ENRICHED',
+  );
+  const leadsWithContacts = params.isAdmin ? leadsWithContactsAll : leadsWithContactsAll.slice(0, 400);
   const allContacts: LeadContactRecord[] = [];
-  const chunkSize = 12;
+  const chunkSize = 15;
 
   for (let i = 0; i < leadsWithContacts.length; i += chunkSize) {
     const chunk = leadsWithContacts.slice(i, i + chunkSize);
     const results = await Promise.all(
       chunk.map(async (lead) => {
         try {
-          const q = query(collection(db, 'leads', lead.leadId, 'contacts'), limit(20));
+          const q = query(collection(db, 'leads', lead.leadId, 'contacts'), limit(25));
           const snap = await getDocs(q);
           return snap.docs.map((d) => d.data() as LeadContactRecord);
         } catch {
@@ -1873,6 +2141,15 @@ export async function saveMcpConnector(
         createdAt: serverTimestamp(),
       });
     }
+    await recordAppVersionChange({
+      category: 'mcp_connector',
+      action: isUpdate ? 'update' : 'create',
+      targetId: connectorId,
+      targetName: sharedFields.name,
+      scopeId: sharedFields.scopeId,
+      summary: `${isUpdate ? 'Updated' : 'Created'} MCP connector "${sharedFields.name}"`,
+      afterObj: { name: sharedFields.name, endpointUrl: sharedFields.endpointUrl, scopeId: sharedFields.scopeId },
+    });
     return connectorId;
   } catch (err) {
     handleFirestoreError(err, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
@@ -1882,6 +2159,13 @@ export async function saveMcpConnector(
 export async function deleteMcpConnector(connectorId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'mcpConnectors', connectorId));
+    await recordAppVersionChange({
+      category: 'mcp_connector',
+      action: 'delete',
+      targetId: connectorId,
+      targetName: connectorId,
+      summary: `Deleted MCP connector ${connectorId}`,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `mcpConnectors/${connectorId}`);
   }
@@ -1903,7 +2187,9 @@ export async function updateLeadLifecycle(
 ): Promise<void> {
   const path = `leads/${leadId}`;
   const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
-  if (updates.lifecycleStage !== undefined) clean.lifecycleStage = updates.lifecycleStage;
+  if (updates.lifecycleStage !== undefined && VALID_LIFECYCLE_STAGES.has(updates.lifecycleStage)) {
+    clean.lifecycleStage = updates.lifecycleStage;
+  }
   if (updates.lifecycleNotes !== undefined) {
     clean.lifecycleNotes = clampStr(updates.lifecycleNotes, 1500);
   }
@@ -2046,3 +2332,261 @@ export async function applyMcpExecutionToLead(params: {
 
   return { executionId, contactsAdded };
 }
+
+/**
+ * Records an immutable application version & configuration change audit log in `/appVersions/{changeId}`.
+ * Non-fatal so auxiliary version audit never blocks the primary save operation.
+ */
+export async function recordAppVersionChange(params: {
+  category: AppVersionChangeCategory;
+  action: AppVersionChangeAction;
+  targetId: string;
+  targetName?: string;
+  scopeId?: string;
+  summary: string;
+  beforeObj?: unknown;
+  afterObj?: unknown;
+  actorRole?: string;
+}): Promise<string | null> {
+  try {
+    const currentUser = auth.currentUser;
+    if (!currentUser?.uid) return null;
+    const changeId = randomId('ver');
+    const actorEmail = normalizeEmailId(currentUser.email || '') || currentUser.uid;
+    const beforeJson = params.beforeObj ? clampStr(JSON.stringify(params.beforeObj), 8000) : '';
+    const afterJson = params.afterObj ? clampStr(JSON.stringify(params.afterObj), 8000) : '';
+
+    await setDoc(doc(db, 'appVersions', changeId), {
+      changeId,
+      appVersion: APP_VERSION,
+      actorUid: currentUser.uid,
+      actorEmail: clampStr(actorEmail, 200),
+      actorRole: clampStr(params.actorRole || 'Operator', 80),
+      category: params.category,
+      action: params.action,
+      targetId: clampStr(params.targetId, 160),
+      targetName: clampStr(params.targetName || params.targetId, 200),
+      scopeId: clampStr(params.scopeId || '', 128),
+      summary: clampStr(params.summary, 600) || `${params.action} ${params.category}`,
+      beforeJson,
+      afterJson,
+      createdAt: serverTimestamp(),
+    });
+    return changeId;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAppVersionChanges(maxLimit = 400): Promise<AppVersionChangeRecord[]> {
+  try {
+    const q = query(collection(db, 'appVersions'), limit(maxLimit));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as AppVersionChangeRecord)
+      .sort((a, b) => {
+        const ta = toDateSafe(a.createdAt)?.getTime() || 0;
+        const tb = toDateSafe(b.createdAt)?.getTime() || 0;
+        return tb - ta;
+      });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'appVersions');
+  }
+}
+
+/**
+ * Persists run-level captured technical call logs (AI, API, Bot/Crawler, MCP, Service)
+ * into `/pipelineRuns/{runId}/techLogs/{logId}` for permanent per-run observability & export.
+ */
+export async function savePipelineRunTechLogs(params: {
+  ownerId: string;
+  runId: string;
+  scopeId: string;
+  logs: TechLogEntry[];
+}): Promise<number> {
+  if (!params.runId || !params.ownerId || !Array.isArray(params.logs) || params.logs.length === 0) {
+    return 0;
+  }
+  const sliced = params.logs.slice(0, 300);
+  let saved = 0;
+  try {
+    // Write in chunks of 5 so non-admin rule read budgets stay low
+    for (let i = 0; i < sliced.length; i += 5) {
+      const chunk = sliced.slice(i, i + 5);
+      const batch = writeBatch(db);
+      for (const entry of chunk) {
+        const logId = sanitizeId(entry.id || randomId('tlog'), 'tlog');
+        batch.set(doc(db, 'pipelineRuns', params.runId, 'techLogs', logId), {
+          logId,
+          ownerId: params.ownerId,
+          runId: params.runId,
+          scopeId: clampStr(entry.scopeId || params.scopeId, 128),
+          timestamp: clampStr(entry.timestamp || new Date().toISOString(), 60),
+          level: entry.level === 'error' || entry.level === 'warn' ? entry.level : 'info',
+          subsystem: clampStr(entry.subsystem || 'service', 40),
+          provider: clampStr(entry.provider || '', 80),
+          model: clampStr(entry.model || '', 120),
+          method: clampStr(entry.method || '', 16),
+          path: clampStr(entry.path || '', 300),
+          targetUrl: clampStr(entry.targetUrl || '', 500),
+          actorEmail: clampStr(entry.actorEmail || '', 200),
+          message: clampStr(entry.message || '', 800),
+          status: typeof entry.status === 'number' ? entry.status : null,
+          durationMs: typeof entry.durationMs === 'number' ? Math.max(0, Math.round(entry.durationMs)) : null,
+          domain: clampStr(entry.domain || '', 255),
+          leadId: clampStr(entry.leadId || '', 128),
+          details: entry.details ? clampStr(entry.details, 4000) : '',
+          stack: entry.stack ? clampStr(entry.stack, 2000) : '',
+          createdAt: serverTimestamp(),
+        });
+        saved += 1;
+      }
+      await batch.commit();
+    }
+    return saved;
+  } catch {
+    return saved;
+  }
+}
+
+export async function fetchPipelineRunTechLogs(runId: string): Promise<TechLogEntry[]> {
+  if (!runId) return [];
+  try {
+    const q = query(collection(db, 'pipelineRuns', runId, 'techLogs'), limit(500));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const raw = d.data() as Record<string, unknown>;
+        const detailsText =
+          typeof raw.details === 'string' && raw.details.trim()
+            ? raw.details
+            : typeof raw.detailsJson === 'string' && raw.detailsJson.trim()
+              ? raw.detailsJson
+              : undefined;
+        const statusNum =
+          typeof raw.status === 'number'
+            ? raw.status
+            : typeof raw.httpStatus === 'number'
+              ? raw.httpStatus
+              : undefined;
+        return {
+          id: String(raw.logId || d.id),
+          timestamp: String(raw.timestamp || ''),
+          level: (raw.level === 'error' || raw.level === 'warn' ? raw.level : 'info') as TechLogEntry['level'],
+          subsystem: String(raw.subsystem || 'service') as TechLogEntry['subsystem'],
+          provider: raw.provider ? String(raw.provider) : undefined,
+          model: raw.model ? String(raw.model) : undefined,
+          method: raw.method ? String(raw.method) : undefined,
+          path: raw.path ? String(raw.path) : undefined,
+          targetUrl: raw.targetUrl ? String(raw.targetUrl) : undefined,
+          actorEmail: raw.actorEmail ? String(raw.actorEmail) : undefined,
+          message: String(raw.message || ''),
+          runId: String(raw.runId || runId),
+          scopeId: raw.scopeId ? String(raw.scopeId) : undefined,
+          domain: raw.domain ? String(raw.domain) : undefined,
+          leadId: raw.leadId ? String(raw.leadId) : undefined,
+          status: statusNum,
+          durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : undefined,
+          details: detailsText,
+          stack: raw.stack ? String(raw.stack) : undefined,
+        };
+      })
+      .sort((a, b) => (a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Synchronizes all workspace Firestore collections and reconciles cached lead summary
+ * counters (contactsCount, primaryEmail, primaryPhone) across scopes.
+ */
+export async function syncWorkspaceDatabases(params: {
+  isAdmin: boolean;
+  visibleLeads: LeadMasterRecord[];
+  actorEmail?: string;
+}): Promise<DatabaseSyncReport> {
+  const startedAt = Date.now();
+  const [scopesSnap, rulesSnap, sourcesSnap, runsSnap, mcpSnap] = await Promise.all([
+    getDocs(query(collection(db, 'harvestScopes'), limit(300))),
+    getDocs(query(collection(db, 'gateRules'), limit(1500))),
+    getDocs(query(collection(db, 'customSources'), limit(500))),
+    getDocs(query(collection(db, 'pipelineRuns'), limit(500))),
+    getDocs(query(collection(db, 'mcpConnectors'), limit(200))),
+  ]);
+
+  let accessGrantsCount = 0;
+  if (params.isAdmin) {
+    try {
+      const grantsSnap = await getDocs(query(collection(db, 'accessGrants'), limit(500)));
+      accessGrantsCount = grantsSnap.size;
+    } catch {
+      accessGrantsCount = 0;
+    }
+  }
+
+  let contactsTotal = 0;
+  let repairedLeadsCount = 0;
+  const contacts = await fetchAllContactsForWorkspace({
+    isAdmin: params.isAdmin,
+    allScopes: params.isAdmin,
+    visibleLeads: params.visibleLeads,
+  });
+  contactsTotal = contacts.length;
+
+  const contactsByLead = new Map<string, LeadContactRecord[]>();
+  for (const c of contacts) {
+    if (!c.leadId) continue;
+    const arr = contactsByLead.get(c.leadId) || [];
+    arr.push(c);
+    contactsByLead.set(c.leadId, arr);
+  }
+
+  for (const lead of params.visibleLeads) {
+    const actualContacts = contactsByLead.get(lead.leadId) || [];
+    const expectedCount = actualContacts.length;
+    const firstEmail = actualContacts.find((c) => c.email)?.email || '';
+    const firstPhone = actualContacts.find((c) => c.phone)?.phone || '';
+    const needsCountFix = expectedCount > 0 && lead.contactsCount !== expectedCount;
+    const needsEmailFix = !lead.primaryEmail && Boolean(firstEmail);
+    const needsPhoneFix = !lead.primaryPhone && Boolean(firstPhone);
+    if (needsCountFix || needsEmailFix || needsPhoneFix) {
+      try {
+        const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+        if (needsCountFix) patch.contactsCount = Math.min(500, expectedCount);
+        if (needsEmailFix) patch.primaryEmail = clampStr(firstEmail, 200);
+        if (needsPhoneFix) patch.primaryPhone = clampStr(firstPhone, 60);
+        await updateDoc(doc(db, 'leads', lead.leadId), patch);
+        repairedLeadsCount += 1;
+      } catch {
+        // Non-fatal per-lead reconciliation
+      }
+    }
+  }
+
+  const report: DatabaseSyncReport = {
+    syncedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAt,
+    scopesCount: scopesSnap.size,
+    gateRulesCount: rulesSnap.size,
+    customSourcesCount: sourcesSnap.size,
+    leadsCount: params.visibleLeads.length,
+    contactsCount: contactsTotal,
+    pipelineRunsCount: runsSnap.size,
+    mcpConnectorsCount: mcpSnap.size,
+    accessGrantsCount,
+    repairedLeadsCount,
+  };
+
+  await recordAppVersionChange({
+    category: 'database_sync',
+    action: 'sync',
+    targetId: 'workspace_databases',
+    targetName: 'All Workspace Firestore Databases',
+    summary: `Synchronized databases (${report.scopesCount} scopes, ${report.leadsCount} leads, ${report.contactsCount} contacts, ${report.repairedLeadsCount} repaired) in ${report.durationMs}ms`,
+    afterObj: report,
+  });
+
+  return report;
+}
+

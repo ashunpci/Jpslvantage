@@ -5,12 +5,25 @@ import { apiFetchJson } from '../lib/safeJson.ts';
 import { DEFAULT_SYSTEM_MODELS, FALLBACK_MODEL_PRESETS } from '../shared/catalog.ts';
 import {
   clearStoredPersonalKey,
+  clearStoredPrimaryApiKey,
   detectKeyFormat,
   getMaskedKeyBadge,
+  getMaskedPrimaryKeyBadge,
   getStoredPersonalKey,
+  getStoredPrimaryApiKey,
   saveStoredPersonalKey,
+  saveStoredPrimaryApiKey,
   validatePersonalKeyForProvider,
 } from '../shared/keyFormats.ts';
+import {
+  clearStoredEnrichmentKey,
+  getEnrichmentConnectorUiState,
+  getStoredEnrichmentKey,
+  saveStoredEnrichmentKey,
+  SERVER_ENRICHMENT_PROVIDERS,
+  setEnrichmentProviderEnabled,
+  type ServerEnrichmentProvider,
+} from '../shared/enrichmentKeys.ts';
 import type {
   AiEvaluationMode,
   AiHealthStatus,
@@ -68,6 +81,75 @@ export function AiSettingsView({
   } | null>(null);
   const [badgeTick, setBadgeTick] = useState(0);
 
+  // Primary Gemini key configuration state
+  const [primaryKeyInput, setPrimaryKeyInput] = useState('');
+  const [testingPrimary, setTestingPrimary] = useState(false);
+  const [primaryTestResult, setPrimaryTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [primaryBadgeTick, setPrimaryBadgeTick] = useState(0);
+
+  void primaryBadgeTick;
+  const primaryBadge = getMaskedPrimaryKeyBadge();
+  const currentPrimaryKey = getStoredPrimaryApiKey();
+
+  const handleTestPrimary = async () => {
+    const keyToTest = primaryKeyInput.trim() || currentPrimaryKey;
+    setTestingPrimary(true);
+    setPrimaryTestResult(null);
+    try {
+      const resp = await apiFetchJson<{ ok: boolean; message: string }>('/api/ai/test-primary', {
+        method: 'POST',
+        extraHeaders: { 'x-primary-api-key': keyToTest },
+        body: { model: config?.defaultSystemModel || DEFAULT_SYSTEM_MODELS[0].id },
+      });
+      setPrimaryTestResult({ ok: resp.ok, message: resp.message });
+    } catch (err) {
+      setPrimaryTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingPrimary(false);
+    }
+  };
+
+  const handleSavePrimary = () => {
+    const clean = primaryKeyInput.trim();
+    if (!clean) {
+      setPrimaryTestResult({ ok: false, message: 'Please enter a primary Gemini API key.' });
+      return;
+    }
+    const detected = detectKeyFormat(clean);
+    if (detected.provider !== 'gemini') {
+      setPrimaryTestResult({
+        ok: false,
+        message: `Expected a Gemini key starting with AQ. or AIza. Detected: ${detected.label}`,
+      });
+      return;
+    }
+    saveStoredPrimaryApiKey(clean);
+    setPrimaryKeyInput('');
+    setPrimaryBadgeTick((t) => t + 1);
+    setPrimaryTestResult({
+      ok: true,
+      message: `Saved primary Gemini key successfully (${detected.label}). Active for all lead harvesting and pipeline runs.`,
+    });
+    onRefreshAiHealth();
+  };
+
+  const handleResetPrimary = () => {
+    clearStoredPrimaryApiKey();
+    setPrimaryKeyInput('');
+    setPrimaryBadgeTick((t) => t + 1);
+    setPrimaryTestResult({
+      ok: true,
+      message: 'Reset to default server System Gemini API key.',
+    });
+    onRefreshAiHealth();
+  };
+
   // Live Gate Simulator state
   const [simDomain, setSimDomain] = useState('example-agency.in');
   const [simCompany, setSimCompany] = useState('Example Digital Studio Pvt Ltd');
@@ -92,17 +174,155 @@ export function AiSettingsView({
     modelUsed: string;
   } | null>(null);
 
-  // TinyFish single-instance test state
-  const [tfDomain, setTfDomain] = useState('razorpay.com');
-  const [tfRunning, setTfRunning] = useState(false);
-  const [tfResult, setTfResult] = useState<{
-    ok: boolean;
-    message: string;
-    legalName?: string;
-    cin?: string;
-    emails?: string[];
-    phones?: string[];
-  } | null>(null);
+  // Server enrichment connectors state (TinyFish, GetLeads, Hunter.io)
+  const [enrichmentTick, setEnrichmentTick] = useState(0);
+  const [enrichmentExpanded, setEnrichmentExpanded] = useState<
+    Record<ServerEnrichmentProvider, boolean>
+  >({
+    tinyfish: false,
+    getleads: false,
+    hunter: false,
+  });
+  const [enrichmentKeyDrafts, setEnrichmentKeyDrafts] = useState<
+    Record<ServerEnrichmentProvider, string>
+  >({
+    tinyfish: '',
+    getleads: '',
+    hunter: '',
+  });
+  const [enrichmentTestDomains, setEnrichmentTestDomains] = useState<
+    Record<ServerEnrichmentProvider, string>
+  >({
+    tinyfish: 'razorpay.com',
+    getleads: 'razorpay.com',
+    hunter: 'razorpay.com',
+  });
+  const [enrichmentTesting, setEnrichmentTesting] = useState<
+    Record<ServerEnrichmentProvider, boolean>
+  >({
+    tinyfish: false,
+    getleads: false,
+    hunter: false,
+  });
+  const [enrichmentResults, setEnrichmentResults] = useState<
+    Partial<
+      Record<
+        ServerEnrichmentProvider,
+        {
+          ok: boolean;
+          message: string;
+          extra?: string;
+        }
+      >
+    >
+  >({});
+  void enrichmentTick;
+
+  const handleSaveEnrichmentKey = (provider: ServerEnrichmentProvider) => {
+    const raw = (enrichmentKeyDrafts[provider] || '').trim();
+    if (!raw) {
+      setEnrichmentResults((prev) => ({
+        ...prev,
+        [provider]: { ok: false, message: 'Paste an API key before saving.' },
+      }));
+      return;
+    }
+    saveStoredEnrichmentKey(provider, raw);
+    setEnrichmentKeyDrafts((prev) => ({ ...prev, [provider]: '' }));
+    setEnrichmentTick((t) => t + 1);
+    setEnrichmentResults((prev) => ({
+      ...prev,
+      [provider]: {
+        ok: true,
+        message: 'Key saved securely in browser localStorage and enabled for Stage 3 enrichment.',
+      },
+    }));
+    onRefreshAiHealth();
+  };
+
+  const handleToggleEnrichmentProvider = (
+    provider: ServerEnrichmentProvider,
+    nextEnabled: boolean,
+  ) => {
+    setEnrichmentProviderEnabled(provider, nextEnabled);
+    setEnrichmentTick((t) => t + 1);
+    setEnrichmentResults((prev) => ({
+      ...prev,
+      [provider]: {
+        ok: true,
+        message: nextEnabled
+          ? 'Connector enabled and active for Stage 3 enrichment.'
+          : 'Connector paused. It will be skipped during pipeline runs.',
+      },
+    }));
+    onRefreshAiHealth();
+  };
+
+  const handleClearEnrichmentKey = (provider: ServerEnrichmentProvider) => {
+    clearStoredEnrichmentKey(provider);
+    setEnrichmentKeyDrafts((prev) => ({ ...prev, [provider]: '' }));
+    setEnrichmentTick((t) => t + 1);
+    setEnrichmentResults((prev) => ({
+      ...prev,
+      [provider]: {
+        ok: true,
+        message: 'Removed saved browser key.',
+      },
+    }));
+    onRefreshAiHealth();
+  };
+
+  const handleTestEnrichmentConnector = async (provider: ServerEnrichmentProvider) => {
+    const domain = (enrichmentTestDomains[provider] || 'razorpay.com').trim() || 'razorpay.com';
+    const draftKey = (enrichmentKeyDrafts[provider] || '').trim() || getStoredEnrichmentKey(provider);
+    setEnrichmentTesting((prev) => ({ ...prev, [provider]: true }));
+    setEnrichmentResults((prev) => ({ ...prev, [provider]: undefined }));
+    try {
+      const endpoint =
+        provider === 'tinyfish'
+          ? '/api/enrichment/tinyfish-test'
+          : provider === 'getleads'
+            ? '/api/enrichment/getleads-test'
+            : '/api/enrichment/hunter-test';
+
+      const res = await apiFetchJson<{
+        ok: boolean;
+        message: string;
+        result?: {
+          legalName?: string;
+          cin?: string;
+        } | null;
+      }>(endpoint, {
+        method: 'POST',
+        body: {
+          domain,
+          ...(draftKey ? { apiKey: draftKey } : {}),
+        },
+      });
+      const extraParts = [
+        res.result?.legalName ? `Entity: ${res.result.legalName}` : '',
+        res.result?.cin ? `CIN: ${res.result.cin}` : '',
+      ].filter(Boolean);
+      setEnrichmentResults((prev) => ({
+        ...prev,
+        [provider]: {
+          ok: res.ok,
+          message: res.message,
+          extra: extraParts.join(' · ') || undefined,
+        },
+      }));
+    } catch (err) {
+      setEnrichmentResults((prev) => ({
+        ...prev,
+        [provider]: {
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    } finally {
+      setEnrichmentTesting((prev) => ({ ...prev, [provider]: false }));
+    }
+  };
 
   // GitHub push state
   const [gitTokenInput, setGitTokenInput] = useState('');
@@ -223,149 +443,12 @@ export function AiSettingsView({
     .slice(0, 60);
 
   return (
-    <div className="space-y-6 max-w-5xl">
+    <div className="space-y-6 w-full">
       <div>
         <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">AI &amp; Enrichment Integrations</h1>
         <p className="text-xs sm:text-sm text-[#5C6470]">
-          The app runs out of the box using the built-in System AI key. All personal backup keys and extra enrichment connectors below are completely optional.
+          The app runs out of the box using the built-in System AI key. All personal backup keys and optional server enrichment connectors at the bottom are completely optional.
         </p>
-      </div>
-
-      {/* Read-only Server Enrichment Connectors Status */}
-      <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold text-[#1A1A1A]">
-              Server Enrichment Connectors (Optional Add-Ons)
-            </h2>
-            <p className="text-xs text-[#5C6470]">
-              Managed securely via AI Studio Secrets — never stored in the browser. Leave blank if you only want built-in website, Contact Us, and MCA/public registry enrichment.
-            </p>
-          </div>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-          <div className="p-3 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-[#1A1A1A]">TinyFish Web Agent</span>
-              <span
-                className={`font-mono font-semibold ${
-                  aiHealth?.enrichmentIntegrations?.tinyfish ? 'text-[#16A34A]' : 'text-[#5C6470]'
-                }`}
-              >
-                {aiHealth?.enrichmentIntegrations?.tinyfish ? 'Connected' : 'Optional'}
-              </span>
-            </div>
-            <p className="text-[#5C6470]">
-              Live browser agent for JS-heavy websites (strictly 1 instance at a time). Extracts footer/terms CIN, Contact Us emails, phones &amp; directors.
-            </p>
-            <div className="font-mono text-[11px] text-[#8A929E]">Secret: TINYFISH_API_KEY</div>
-            {aiHealth?.enrichmentIntegrations?.tinyfish && (
-              <div className="pt-2 border-t border-[#E5E7EB] space-y-1.5">
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={tfDomain}
-                    onChange={(e) => setTfDomain(e.target.value)}
-                    placeholder="company.in"
-                    className="flex-1 min-w-0 px-2 py-1 text-[11px] font-mono bg-white border border-[#E5E7EB] rounded"
-                  />
-                  <button
-                    type="button"
-                    disabled={tfRunning || !tfDomain.trim()}
-                    onClick={async () => {
-                      setTfRunning(true);
-                      setTfResult(null);
-                      try {
-                        const res = await apiFetchJson<{
-                          ok: boolean;
-                          message: string;
-                          result?: {
-                            legalName?: string;
-                            cin?: string;
-                            emails?: string[];
-                            phones?: string[];
-                          } | null;
-                        }>('/api/enrichment/tinyfish-test', {
-                          method: 'POST',
-                          body: { domain: tfDomain.trim() },
-                        });
-                        setTfResult({
-                          ok: res.ok,
-                          message: res.message,
-                          legalName: res.result?.legalName,
-                          cin: res.result?.cin,
-                          emails: res.result?.emails,
-                          phones: res.result?.phones,
-                        });
-                      } catch (err) {
-                        setTfResult({
-                          ok: false,
-                          message: err instanceof Error ? err.message : String(err),
-                        });
-                      } finally {
-                        setTfRunning(false);
-                      }
-                    }}
-                    className="px-2.5 py-1 text-[11px] font-medium bg-[#5A189A] text-white rounded hover:bg-[#431074] disabled:opacity-50 whitespace-nowrap"
-                  >
-                    {tfRunning ? 'Running...' : 'Run 1 Test'}
-                  </button>
-                </div>
-                {tfResult && (
-                  <div
-                    className={`p-2 rounded text-[11px] break-words ${
-                      tfResult.ok
-                        ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
-                        : 'bg-red-50 text-red-800 border border-red-200'
-                    }`}
-                  >
-                    <div>{tfResult.message}</div>
-                    {tfResult.ok && (tfResult.legalName || tfResult.cin) && (
-                      <div className="font-mono mt-1">
-                        {tfResult.legalName ? `Entity: ${tfResult.legalName}` : ''}
-                        {tfResult.cin ? ` · CIN: ${tfResult.cin}` : ''}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="p-3 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-[#1A1A1A]">GetLeads API</span>
-              <span
-                className={`font-mono font-semibold ${
-                  aiHealth?.enrichmentIntegrations?.getleads ? 'text-[#16A34A]' : 'text-[#5C6470]'
-                }`}
-              >
-                {aiHealth?.enrichmentIntegrations?.getleads ? 'Connected' : 'Optional'}
-              </span>
-            </div>
-            <p className="text-[#5C6470]">
-              Optional B2B decision-maker contact directory lookup by company domain.
-            </p>
-            <div className="font-mono text-[11px] text-[#8A929E]">Secret: GETLEADS_API_KEY</div>
-          </div>
-
-          <div className="p-3 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-[#1A1A1A]">Hunter.io v2</span>
-              <span
-                className={`font-mono font-semibold ${
-                  aiHealth?.enrichmentIntegrations?.hunter ? 'text-[#16A34A]' : 'text-[#5C6470]'
-                }`}
-              >
-                {aiHealth?.enrichmentIntegrations?.hunter ? 'Connected' : 'Optional'}
-              </span>
-            </div>
-            <p className="text-[#5C6470]">
-              Optional domain email finder (50 free monthly lookups on Hunter free tier).
-            </p>
-            <div className="font-mono text-[11px] text-[#8A929E]">Secret: HUNTER_API_KEY</div>
-          </div>
-        </div>
       </div>
 
       {/* 1. System Health & Throughput Controls */}
@@ -376,7 +459,7 @@ export function AiSettingsView({
               01. System Default AI & Health Probe
             </h2>
             <p className="text-xs text-[#5C6470]">
-              Server always invokes the configured system default Gemini model first using environment secrets.
+              Server invokes your active primary Gemini key and default model first across all harvesting, crawling, auditing, and enrichment stages.
             </p>
           </div>
           <button
@@ -462,6 +545,81 @@ export function AiSettingsView({
             </label>
           </div>
         )}
+      </div>
+
+      {/* Primary Gemini API Key & Model Configuration */}
+      <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-[#1A1A1A]">
+            Primary Gemini API Key &amp; Model
+          </h2>
+          <p className="text-xs text-[#5C6470]">
+            Uses the built-in System Gemini API key from the server environment by default. Add a personal primary key only if you want to override it or if quota exhausts.
+          </p>
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[#1A1A1A]">
+              Primary Key Status:{' '}
+              <strong className={primaryBadge.isCustom ? 'text-[#16A34A]' : 'text-[#5A189A]'}>
+                {primaryBadge.label}
+              </strong>
+            </span>
+            <button
+              type="button"
+              onClick={handleResetPrimary}
+              className="text-xs font-medium text-[#DC2626] hover:underline"
+            >
+              Reset to Default Key
+            </button>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="password"
+              autoComplete="off"
+              value={primaryKeyInput}
+              onChange={(e) => {
+                setPrimaryKeyInput(e.target.value);
+                setPrimaryTestResult(null);
+              }}
+              placeholder="Paste new primary Gemini API key (AQ.* or AIza*)..."
+              className="flex-1 px-3 py-2 text-sm font-mono border border-[#E5E7EB] rounded-md"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={testingPrimary}
+                onClick={handleTestPrimary}
+                className="px-3.5 py-2 text-xs font-medium border border-[#E5E7EB] rounded-md hover:bg-[#F5F6F8] disabled:opacity-50 whitespace-nowrap"
+              >
+                {testingPrimary ? 'Testing...' : 'Test Primary Key'}
+              </button>
+              <button
+                type="button"
+                disabled={!primaryKeyInput.trim()}
+                onClick={handleSavePrimary}
+                className="px-4 py-2 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-45 whitespace-nowrap"
+              >
+                Save Primary Key
+              </button>
+            </div>
+          </div>
+
+          {primaryTestResult && (
+            <div
+              className={`p-3 rounded-md text-xs flex items-start gap-2 ${
+                primaryTestResult.ok
+                  ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                  : 'bg-red-50 border border-red-200 text-red-800'
+              }`}
+            >
+              {primaryTestResult.ok && <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />}
+              <span>{primaryTestResult.message}</span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 2. Automatic Failover Policy & Masked Personal Key Manager */}
@@ -825,6 +983,188 @@ export function AiSettingsView({
             )}
           </div>
         )}
+      </div>
+
+      {/* 06. Server Enrichment Connectors (Optional Configuration Placeholder) */}
+      <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#1A1A1A]">
+              06. Server Enrichment Connectors (Optional)
+            </h2>
+            <p className="text-xs text-[#5C6470]">
+              Configure and enable optional Stage 3 external enrichment APIs below, or leave unconfigured to rely solely on built-in website, Contact Us, and MCA/public registry enrichment.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-[#5C6470]">
+            {
+              SERVER_ENRICHMENT_PROVIDERS.filter(
+                (p) =>
+                  getEnrichmentConnectorUiState(
+                    p.id,
+                    Boolean(
+                      aiHealth?.enrichmentServerSecrets?.[p.id] ||
+                        aiHealth?.enrichmentIntegrations?.[p.id],
+                    ),
+                  ).active,
+              ).length
+            }{' '}
+            / {SERVER_ENRICHMENT_PROVIDERS.length} Active
+          </span>
+        </div>
+
+        <div className="space-y-2.5">
+          {SERVER_ENRICHMENT_PROVIDERS.map((meta) => {
+            const uiState = getEnrichmentConnectorUiState(
+              meta.id,
+              Boolean(aiHealth?.enrichmentServerSecrets?.[meta.id]),
+            );
+            const expanded = Boolean(enrichmentExpanded[meta.id]);
+            const testResult = enrichmentResults[meta.id];
+            const isTesting = Boolean(enrichmentTesting[meta.id]);
+            const draftVal = enrichmentKeyDrafts[meta.id] || '';
+            const testDomain = enrichmentTestDomains[meta.id] || meta.defaultTestDomain;
+
+            return (
+              <div
+                key={meta.id}
+                className="p-3.5 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-[#1A1A1A] text-sm">{meta.name}</span>
+                      <span className="font-mono text-[11px] text-[#8A929E]">{meta.envVarName}</span>
+                      <span
+                        className={`font-mono text-[11px] font-semibold ${
+                          uiState.active
+                            ? 'text-[#16A34A]'
+                            : uiState.configured
+                              ? 'text-[#D97706]'
+                              : 'text-[#5C6470]'
+                        }`}
+                      >
+                        · {uiState.active ? uiState.statusLabel : uiState.configured ? 'Paused' : 'Optional Placeholder'}
+                      </span>
+                    </div>
+                    <p className="text-[#5C6470] mt-0.5">{meta.description}</p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {uiState.configured && (
+                      <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1A1A1A] cursor-pointer px-2.5 py-1 bg-white border border-[#E5E7EB] rounded-md">
+                        <input
+                          type="checkbox"
+                          checked={uiState.enabled}
+                          onChange={(e) =>
+                            handleToggleEnrichmentProvider(meta.id, e.target.checked)
+                          }
+                          className="accent-[#5A189A]"
+                        />
+                        <span>{uiState.enabled ? 'Enabled' : 'Disabled'}</span>
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEnrichmentExpanded((prev) => ({
+                          ...prev,
+                          [meta.id]: !prev[meta.id],
+                        }))
+                      }
+                      className="px-3 py-1.5 text-xs font-medium border border-[#E5E7EB] bg-white text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] whitespace-nowrap"
+                    >
+                      {enrichmentExpanded[meta.id] ? 'Hide Config' : uiState.configured ? 'Edit Key' : 'Configure & Enable'}
+                    </button>
+                  </div>
+                </div>
+
+                {expanded && (
+                  <div className="pt-2.5 border-t border-[#E5E7EB] space-y-2.5">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={draftVal}
+                        onChange={(e) =>
+                          setEnrichmentKeyDrafts((prev) => ({
+                            ...prev,
+                            [meta.id]: e.target.value,
+                          }))
+                        }
+                        placeholder={
+                          uiState.hasBrowserKey
+                            ? 'Saved in browser localStorage (paste new key to replace)...'
+                            : meta.placeholder
+                        }
+                        className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono bg-white border border-[#E5E7EB] rounded-md"
+                      />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={!draftVal.trim()}
+                          onClick={() => handleSaveEnrichmentKey(meta.id)}
+                          className="px-3 py-1.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-45 whitespace-nowrap"
+                        >
+                          Save &amp; Enable
+                        </button>
+                        {uiState.hasBrowserKey && (
+                          <button
+                            type="button"
+                            onClick={() => handleClearEnrichmentKey(meta.id)}
+                            className="px-2.5 py-1.5 text-xs font-medium text-[#DC2626] border border-[#FECACA] bg-white rounded-md hover:bg-[#FEF2F2] whitespace-nowrap"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {(uiState.active || draftVal.trim()) && (
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <input
+                          type="text"
+                          value={testDomain}
+                          onChange={(e) =>
+                            setEnrichmentTestDomains((prev) => ({
+                              ...prev,
+                              [meta.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="company.in"
+                          className="w-full sm:w-56 px-2.5 py-1.5 text-xs font-mono bg-white border border-[#E5E7EB] rounded-md"
+                        />
+                        <button
+                          type="button"
+                          disabled={isTesting || !testDomain.trim()}
+                          onClick={() => handleTestEnrichmentConnector(meta.id)}
+                          className="px-3 py-1.5 text-xs font-medium border border-[#E5E7EB] bg-white text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-50 whitespace-nowrap w-fit"
+                        >
+                          {isTesting ? 'Testing...' : 'Test Connection'}
+                        </button>
+                      </div>
+                    )}
+
+                    {testResult && (
+                      <div
+                        className={`p-2.5 rounded-md text-xs break-words ${
+                          testResult.ok
+                            ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+                            : 'bg-red-50 text-red-800 border border-red-200'
+                        }`}
+                      >
+                        <div>{testResult.message}</div>
+                        {testResult.extra && (
+                          <div className="font-mono mt-1">{testResult.extra}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* Masked Personal Fallback Key Modal */}

@@ -172,8 +172,27 @@ export function McpConnectorsView({
   const [expandedToolsIds, setExpandedToolsIds] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Add / Edit modal drawer state
+  // Add / Edit modal drawer state & inline quick-attach state
   const [draft, setDraft] = useState<ConnectorDraft | null>(null);
+  const [showAttachPanel, setShowAttachPanel] = useState(false);
+  const [attachName, setAttachName] = useState('');
+  const [attachProvider, setAttachProvider] = useState('');
+  const [attachEndpointUrl, setAttachEndpointUrl] = useState('');
+  const [attachScopeId, setAttachScopeId] = useState('');
+  const [attachTransport, setAttachTransport] = useState<McpTransportType>('streamable_http');
+  const [attachAuthType, setAttachAuthType] = useState<McpAuthType>('bearer');
+  const [attachAuthHeaderName, setAttachAuthHeaderName] = useState('Authorization');
+  const [attachLocalToken, setAttachLocalToken] = useState('');
+  const [attachPerspective, setAttachPerspective] = useState<McpPerspective>('lead_enrichment');
+  const [attachCategory, setAttachCategory] = useState<string>('Lead & Contact Enrichment');
+  const [attachDescription, setAttachDescription] = useState('');
+  const [attachDefaultToolName, setAttachDefaultToolName] = useState('');
+  const [attachAutoRun, setAttachAutoRun] = useState(true);
+  const [attachDiscoveredTools, setAttachDiscoveredTools] = useState<McpToolDescriptor[]>([]);
+  const [attachTestStatus, setAttachTestStatus] = useState<'untested' | 'connected' | 'error'>('untested');
+  const [attachTestMessage, setAttachTestMessage] = useState('');
+  const [testingAttach, setTestingAttach] = useState(false);
+  const [savingAttach, setSavingAttach] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [testingDraft, setTestingDraft] = useState(false);
 
@@ -295,34 +314,57 @@ export function McpConnectorsView({
     [connectors, activeScope],
   );
 
-  const openNewCustomDraft = () => {
-    const defaultScopeId = isAdmin
+  const getDefaultScopeAssignment = () =>
+    isAdmin
       ? 'ALL'
-      : scopes.find((s) => canManageScope(s.scopeId))?.scopeId || effectiveScopeId;
+      : scopes.find((s) => canManageScope(s.scopeId))?.scopeId || effectiveScopeId || 'ALL';
+
+  const openAttachInlinePanel = () => {
+    setAttachName('');
+    setAttachProvider('');
+    setAttachEndpointUrl('');
+    setAttachScopeId(getDefaultScopeAssignment());
+    setAttachTransport('streamable_http');
+    setAttachAuthType('bearer');
+    setAttachAuthHeaderName('Authorization');
+    setAttachLocalToken('');
+    setAttachPerspective(perspectiveFilter === 'ALL' ? 'lead_enrichment' : perspectiveFilter);
+    setAttachCategory('Lead & Contact Enrichment');
+    setAttachDescription('');
+    setAttachDefaultToolName('');
+    setAttachAutoRun(true);
+    setAttachDiscoveredTools([]);
+    setAttachTestStatus('untested');
+    setAttachTestMessage('');
+    setShowAttachPanel(true);
+  };
+
+  const openNewCustomDraft = () => {
+    const defaultScopeId = getDefaultScopeAssignment();
 
     setDraft({
       catalogId: '',
-      scopeId: defaultScopeId || 'ALL',
-      name: '',
-      provider: '',
-      description: '',
-      endpointUrl: '',
+      scopeId: attachScopeId || defaultScopeId,
+      name: attachName,
+      provider: attachProvider,
+      description: attachDescription,
+      endpointUrl: attachEndpointUrl,
       docsUrl: '',
-      transport: 'streamable_http',
-      authType: 'bearer',
-      authHeaderName: 'Authorization',
-      localAuthToken: '',
+      transport: attachTransport,
+      authType: attachAuthType,
+      authHeaderName: attachAuthHeaderName || 'Authorization',
+      localAuthToken: attachLocalToken,
       hasExistingLocalToken: false,
-      perspective: perspectiveFilter === 'ALL' ? 'lead_enrichment' : perspectiveFilter,
-      category: 'Lead & Contact Enrichment',
+      perspective: attachPerspective,
+      category: attachCategory,
       lifecycleStages: ['ENRICHING', 'QUALIFIED'],
       growthOutcomes: ['Contact & Email Coverage'],
       enabled: true,
-      autoRunOnEnrich: true,
-      defaultToolName: '',
-      discoveredTools: [],
-      lastTestStatus: 'untested',
-      lastTestMessage: '',
+      autoRunOnEnrich: attachAutoRun,
+      defaultToolName: attachDefaultToolName,
+      discoveredTools: attachDiscoveredTools,
+      lastTestStatus: attachTestStatus,
+      lastTestMessage: attachTestMessage,
       lastTestedAt: '',
     });
   };
@@ -556,10 +598,11 @@ export function McpConnectorsView({
       onToast(
         draft.connectorId
           ? `Updated MCP connector "${cleanName}".`
-          : `Added MCP connector "${cleanName}".`,
+          : `Attached MCP connector "${cleanName}".`,
         'success',
       );
       setDraft(null);
+      setShowAttachPanel(false);
       setSubTab('connected');
     } catch (err) {
       onToast(
@@ -568,6 +611,123 @@ export function McpConnectorsView({
       );
     } finally {
       setSavingDraft(false);
+    }
+  };
+
+  const handleTestInlineAttach = async () => {
+    const url = attachEndpointUrl.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      onToast('Enter a valid https:// MCP endpoint URL before testing.', 'error');
+      return;
+    }
+    setTestingAttach(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (attachLocalToken.trim() && attachAuthType !== 'none') {
+        headers['X-MCP-Auth-Token'] = attachLocalToken.trim();
+      }
+      const res = await apiFetchJson<McpInspectResponse>('/api/mcp/inspect', {
+        method: 'POST',
+        extraHeaders: headers,
+        body: {
+          endpointUrl: url,
+          authType: attachAuthType,
+          authHeaderName: attachAuthHeaderName,
+        },
+      });
+      const tools = res.tools || [];
+      setAttachDiscoveredTools(tools);
+      if (!attachName.trim() && res.serverName) {
+        setAttachName(res.serverName);
+      }
+      if (!attachDefaultToolName && tools[0]?.name) {
+        setAttachDefaultToolName(tools[0].name);
+      }
+      setAttachTestStatus(res.ok ? 'connected' : 'error');
+      setAttachTestMessage(res.message);
+      onToast(
+        res.ok
+          ? `Connected to ${res.serverName || attachName || 'MCP server'} (${tools.length} tool(s), ${res.latencyMs}ms).`
+          : res.message,
+        res.ok ? 'success' : 'error',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not connect to MCP server.';
+      setAttachTestStatus('error');
+      setAttachTestMessage(msg);
+      onToast(msg, 'error');
+    } finally {
+      setTestingAttach(false);
+    }
+  };
+
+  const handleSaveInlineAttach = async () => {
+    const cleanUrl = attachEndpointUrl.trim();
+    const targetScopeId = attachScopeId || getDefaultScopeAssignment();
+    const derivedName =
+      attachName.trim() ||
+      (() => {
+        try {
+          return new URL(cleanUrl).hostname.replace(/^www\./, '');
+        } catch {
+          return '';
+        }
+      })();
+    if (!derivedName) {
+      onToast('Enter an MCP connector name.', 'error');
+      return;
+    }
+    if (!/^https:\/\//i.test(cleanUrl)) {
+      onToast('MCP endpoint URL must start with https://', 'error');
+      return;
+    }
+    if (!canManageConnector(targetScopeId)) {
+      onToast('You do not have Full Access for the selected scope.', 'error');
+      return;
+    }
+
+    setSavingAttach(true);
+    try {
+      const savedId = await onSaveConnector({
+        catalogId: '',
+        scopeId: targetScopeId,
+        name: derivedName,
+        provider: attachProvider.trim() || derivedName,
+        description: attachDescription.trim(),
+        endpointUrl: cleanUrl,
+        docsUrl: '',
+        transport: attachTransport,
+        authType: attachAuthType,
+        authHeaderName: attachAuthHeaderName.trim(),
+        perspective: attachPerspective,
+        category: attachCategory,
+        lifecycleStages: ['ENRICHING', 'QUALIFIED'],
+        growthOutcomes: ['Contact & Email Coverage'],
+        enabled: true,
+        autoRunOnEnrich: attachAutoRun,
+        defaultToolName: attachDefaultToolName.trim(),
+        discoveredToolsJson: JSON.stringify(attachDiscoveredTools.slice(0, 60)),
+        lastTestStatus: attachTestStatus,
+        lastTestMessage: attachTestMessage,
+        lastTestedAt: attachTestStatus !== 'untested' ? new Date().toISOString() : '',
+      });
+
+      if (attachAuthType === 'none') {
+        clearMcpConnectorToken(savedId);
+      } else if (attachLocalToken.trim()) {
+        setMcpConnectorToken(savedId, attachLocalToken.trim());
+      }
+
+      onToast(`Attached new MCP server "${derivedName}".`, 'success');
+      setShowAttachPanel(false);
+      setSubTab('connected');
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Could not attach MCP connector.',
+        'error',
+      );
+    } finally {
+      setSavingAttach(false);
     }
   };
 
@@ -696,7 +856,7 @@ export function McpConnectorsView({
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
-        <div className="space-y-1">
+        <div className="space-y-1 min-w-0 flex-1">
           {activeScope && (
             <p className="text-xs font-medium text-[#5A189A]">
               Active Scope · {activeScope.name}
@@ -711,25 +871,272 @@ export function McpConnectorsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div className="text-xs font-mono tabular-nums text-[#5C6470] px-3 py-2 bg-white border border-[#E5E7EB] rounded-md">
+          <div className="inline-flex items-center h-9 text-xs font-mono tabular-nums text-[#5C6470] px-3 bg-white border border-[#E5E7EB] rounded-md whitespace-nowrap">
             <span className="font-semibold text-[#1A1A1A]">
               {enabledConnectorsForActiveScope.length}
-            </span>{' '}
-            active ·{' '}
-            <span className="font-semibold text-[#1A1A1A]">{connectors.length}</span> total
+            </span>
+            <span className="mx-1">active ·</span>
+            <span className="font-semibold text-[#1A1A1A] mr-1">{connectors.length}</span>total
           </div>
           {canCreateAnyConnector && (
             <button
               type="button"
-              onClick={openNewCustomDraft}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
+              onClick={() => {
+                if (showAttachPanel) {
+                  setShowAttachPanel(false);
+                } else {
+                  openAttachInlinePanel();
+                }
+              }}
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add Custom MCP Server
+              {showAttachPanel ? 'Close Attach Panel' : 'Attach New MCP Server'}
             </button>
           )}
         </div>
       </div>
+
+      {/* INLINE ATTACH NEW MCP SERVER WORKSPACE PANEL */}
+      {showAttachPanel && canCreateAnyConnector && (
+        <div className="bg-white border border-[#5A189A]/35 rounded-lg p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-[#F0F1F4]">
+            <div>
+              <h2 className="text-sm font-bold text-[#1A1A1A]">Attach New MCP Server</h2>
+              <p className="text-xs text-[#5C6470]">
+                Connect any remote Streamable HTTP or SSE MCP server to Jio Vantage, test live tools, and attach it to a scope or across all applicable scopes.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={openNewCustomDraft}
+                className="px-2.5 py-1.5 text-xs font-medium border border-[#E5E7EB] text-[#374151] rounded-md hover:bg-[#F5F6F8] whitespace-nowrap"
+              >
+                Full Lifecycle Options
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAttachPanel(false)}
+                aria-label="Close attach MCP panel"
+                className="p-1.5 text-[#5C6470] hover:text-[#1A1A1A] rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <label className="space-y-1">
+              <span className="font-medium text-[#1A1A1A]">MCP Server Name *</span>
+              <input
+                type="text"
+                value={attachName}
+                onChange={(e) => setAttachName(e.target.value)}
+                placeholder="e.g., Internal CRM MCP / Clearbit MCP"
+                className="w-full px-3 py-2 border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A]"
+              />
+            </label>
+
+            <label className="space-y-1 md:col-span-2">
+              <span className="font-medium text-[#1A1A1A]">Remote MCP Endpoint URL (HTTPS) *</span>
+              <input
+                type="url"
+                value={attachEndpointUrl}
+                onChange={(e) => setAttachEndpointUrl(e.target.value)}
+                placeholder="https://mcp.your-provider.com/mcp"
+                className="w-full px-3 py-2 font-mono border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A]"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="font-medium text-[#1A1A1A]">Attach To Scope</span>
+              <select
+                value={attachScopeId || getDefaultScopeAssignment()}
+                onChange={(e) => setAttachScopeId(e.target.value)}
+                className="w-full px-3 py-2 bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A]"
+              >
+                {isAdmin && (
+                  <option value="ALL">All Applicable Scopes (Auto-Matched)</option>
+                )}
+                {manageableScopes.map((s) => (
+                  <option key={s.scopeId} value={s.scopeId}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="font-medium text-[#1A1A1A]">Transport Protocol</span>
+              <select
+                value={attachTransport}
+                onChange={(e) => setAttachTransport(e.target.value as McpTransportType)}
+                className="w-full px-3 py-2 bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A]"
+              >
+                <option value="streamable_http">Streamable HTTP (JSON-RPC 2.0)</option>
+                <option value="sse">HTTP + SSE Stream</option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="font-medium text-[#1A1A1A]">Perspective</span>
+              <select
+                value={attachPerspective}
+                onChange={(e) => setAttachPerspective(e.target.value as McpPerspective)}
+                className="w-full px-3 py-2 bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A]"
+              >
+                {MCP_PERSPECTIVE_OPTIONS.filter((o) => o.id !== 'ALL').map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className={`space-y-1 ${attachAuthType === 'none' ? 'md:col-span-3' : ''}`}>
+              <span className="font-medium text-[#1A1A1A]">Auth Mode</span>
+              <select
+                value={attachAuthType}
+                onChange={(e) => {
+                  const next = e.target.value as McpAuthType;
+                  setAttachAuthType(next);
+                  setAttachAuthHeaderName(
+                    next === 'api_key' ? 'X-API-Key' : next === 'bearer' ? 'Authorization' : '',
+                  );
+                }}
+                className="w-full h-9 px-3 bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+              >
+                <option value="none">No Auth (Public Endpoint)</option>
+                <option value="bearer">Bearer Token</option>
+                <option value="api_key">Custom API Key Header</option>
+              </select>
+            </label>
+
+            {attachAuthType === 'api_key' && (
+              <label className="space-y-1">
+                <span className="font-medium text-[#1A1A1A]">API Key Header Name</span>
+                <input
+                  type="text"
+                  value={attachAuthHeaderName}
+                  onChange={(e) => setAttachAuthHeaderName(e.target.value)}
+                  placeholder="X-API-Key"
+                  className="w-full px-3 py-2 font-mono border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+                />
+              </label>
+            )}
+
+            {attachAuthType !== 'none' && (
+              <label
+                className={`space-y-1 ${attachAuthType === 'api_key' ? '' : 'md:col-span-2'}`}
+              >
+                <span className="font-medium text-[#1A1A1A]">
+                  Access Token / API Key (Stored Only in Browser)
+                </span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={attachLocalToken}
+                  onChange={(e) => setAttachLocalToken(e.target.value)}
+                  placeholder="Paste secret token or API key..."
+                  className="w-full px-3 py-2 font-mono border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+                />
+              </label>
+            )}
+
+            <label className="space-y-1">
+              <span className="font-medium text-[#1A1A1A]">Default Tool Name (Optional)</span>
+              {attachDiscoveredTools.length > 0 ? (
+                <select
+                  value={attachDefaultToolName}
+                  onChange={(e) => setAttachDefaultToolName(e.target.value)}
+                  className="w-full px-3 py-2 font-mono bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+                >
+                  <option value="">Select discovered tool...</option>
+                  {attachDiscoveredTools.map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={attachDefaultToolName}
+                  onChange={(e) => setAttachDefaultToolName(e.target.value)}
+                  placeholder="e.g., enrich_company"
+                  className="w-full px-3 py-2 font-mono border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+                />
+              )}
+            </label>
+
+            <label className="space-y-1 md:col-span-2">
+              <span className="font-medium text-[#1A1A1A]">Purpose / Description (Optional)</span>
+              <input
+                type="text"
+                value={attachDescription}
+                onChange={(e) => setAttachDescription(e.target.value)}
+                placeholder="Briefly describe what lead enrichment or CRM sync actions this MCP server provides"
+                className="w-full px-3 py-2 border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-[#F0F1F4]">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-[#1A1A1A] font-medium">
+                <input
+                  type="checkbox"
+                  checked={attachAutoRun}
+                  onChange={(e) => setAttachAutoRun(e.target.checked)}
+                  className="accent-[#5A189A]"
+                />
+                Auto-run default tool during lead enrichment
+              </label>
+              {attachTestStatus === 'connected' && (
+                <span className="font-mono text-[11px] text-[#16A34A] font-semibold">
+                  Connected · {attachDiscoveredTools.length} tool(s) loaded
+                </span>
+              )}
+              {attachTestStatus === 'error' && (
+                <span className="font-mono text-[11px] text-[#DC2626]">
+                  {attachTestMessage}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={testingAttach}
+                onClick={handleTestInlineAttach}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-[#E5E7EB] bg-white text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {testingAttach ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#5A189A]" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-[#5A189A]" />
+                )}
+                {testingAttach ? 'Testing...' : 'Test & Discover Tools'}
+              </button>
+
+              <button
+                type="button"
+                disabled={savingAttach}
+                onClick={handleSaveInlineAttach}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {savingAttach ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                {savingAttach ? 'Attaching...' : 'Attach MCP Connector'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Primary Sub-Navigation Tabs */}
       <div className="flex items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg w-full sm:w-fit overflow-x-auto no-scrollbar">
@@ -1051,11 +1458,11 @@ export function McpConnectorsView({
               {canCreateAnyConnector && (
                 <button
                   type="button"
-                  onClick={openNewCustomDraft}
+                  onClick={openAttachInlinePanel}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Server
+                  Attach New MCP
                 </button>
               )}
             </div>
@@ -1084,7 +1491,7 @@ export function McpConnectorsView({
                 No MCP connectors configured yet
               </div>
               <p className="text-xs text-[#5C6470] max-w-md mx-auto">
-                Add connectors from the Discover &amp; Filter catalog (HubSpot, Apollo, Firecrawl, Exa, Zoho CRM, Stripe, Ahrefs) or register any custom HTTPS MCP endpoint. Applicable connectors run automatically across all matching scopes.
+                Add connectors from the Discover &amp; Filter catalog (HubSpot, Apollo, Firecrawl, Exa, Zoho CRM, Stripe, Ahrefs) or attach any custom HTTPS MCP endpoint directly. Applicable connectors run automatically across all matching scopes.
               </p>
               <div className="flex items-center justify-center gap-2">
                 <button
@@ -1097,10 +1504,10 @@ export function McpConnectorsView({
                 {canCreateAnyConnector && (
                   <button
                     type="button"
-                    onClick={openNewCustomDraft}
+                    onClick={openAttachInlinePanel}
                     className="px-3.5 py-2 text-xs font-medium border border-[#E5E7EB] text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8]"
                   >
-                    Add Custom Endpoint
+                    Attach New MCP Endpoint
                   </button>
                 )}
               </div>
@@ -1421,7 +1828,7 @@ export function McpConnectorsView({
             <div className="px-5 py-4 border-b border-[#E5E7EB] flex items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-[#1A1A1A]">
-                  {draft.connectorId ? 'Edit MCP Connector' : 'Configure MCP Connector'}
+                  {draft.connectorId ? 'Edit MCP Connector' : 'Attach MCP Connector'}
                 </h2>
                 <p className="text-xs text-[#5C6470]">
                   Connect any remote Streamable HTTP or SSE MCP server for lead enrichment or CRM lifecycle actions.
@@ -1814,7 +2221,7 @@ export function McpConnectorsView({
                 ) : (
                   <Check className="w-3.5 h-3.5" />
                 )}
-                {savingDraft ? 'Saving...' : draft.connectorId ? 'Save Changes' : 'Save MCP Connector'}
+                {savingDraft ? 'Saving...' : draft.connectorId ? 'Save Changes' : 'Attach MCP Connector'}
               </button>
             </div>
           </div>

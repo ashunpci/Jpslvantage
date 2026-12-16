@@ -2,9 +2,11 @@ import {
   AlertTriangle,
   Check,
   Download,
+  Layers,
   Loader2,
   RefreshCw,
   Sparkles,
+  Swords,
   Trash2,
   X,
 } from 'lucide-react';
@@ -56,6 +58,7 @@ interface LeadMasterViewProps {
   activeFilterCount: number;
   canDownload?: boolean;
   canRun?: boolean;
+  isAdmin?: boolean;
   canDeleteLead?: (lead: LeadMasterRecord) => boolean;
   isPipelineRunning?: boolean;
   enrichingLeadIds?: Record<string, boolean>;
@@ -80,6 +83,7 @@ interface LeadMasterViewProps {
     },
   ) => void;
   onExportFiltered: (filteredLeads: LeadMasterRecord[]) => Promise<void>;
+  onDownloadAllScopes?: () => Promise<void>;
 }
 
 const TIER_TABS = [
@@ -115,6 +119,7 @@ export function LeadMasterView({
   activeFilterCount,
   canDownload = true,
   canRun = true,
+  isAdmin = false,
   canDeleteLead,
   isPipelineRunning = false,
   enrichingLeadIds = {},
@@ -131,15 +136,21 @@ export function LeadMasterView({
   onDeleteLeadsBulk,
   onReAuditAndEnrichLeads,
   onExportFiltered,
+  onDownloadAllScopes,
 }: LeadMasterViewProps) {
   const [exporting, setExporting] = useState(false);
+  const [exportingAll, setExportingAll] = useState(false);
+  const [viewAllScopes, setViewAllScopes] = useState(false);
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
   const [confirmDeleteRun, setConfirmDeleteRun] = useState(false);
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
 
-  const effectiveScopeId = activeScopeId || filters.scopeId || scopes[0]?.scopeId || '';
-  const activeScope = scopes.find((s) => s.scopeId === effectiveScopeId) || null;
+  const effectiveScopeId =
+    isAdmin && viewAllScopes ? '' : activeScopeId || filters.scopeId || scopes[0]?.scopeId || '';
+  const activeScope = effectiveScopeId
+    ? scopes.find((s) => s.scopeId === effectiveScopeId) || null
+    : null;
   const showCrossBorderFx = isCrossBorderFxScope(activeScope);
   const targeting = detectScopeTargetingMode(activeScope);
 
@@ -221,7 +232,7 @@ export function LeadMasterView({
     if (filters.modelState === 'fallback' && !l.usedFallback) return false;
     if (filters.q) {
       const q = filters.q.toLowerCase();
-      const hay = `${l.companyName} ${l.domain} ${l.city} ${l.icpSegment} ${l.legalName} ${l.cin} ${l.llpin || ''} ${l.gstin || ''} ${l.pan || ''} ${l.companyStatus || ''} ${l.entityType || ''} ${l.purposeCode} ${l.primaryEmail || ''} ${l.primaryPhone || ''} ${l.annualTurnover || ''}`.toLowerCase();
+      const hay = `${l.companyName} ${l.domain} ${l.city} ${l.icpSegment} ${l.legalName} ${l.cin} ${l.llpin || ''} ${l.gstin || ''} ${l.pan || ''} ${l.companyStatus || ''} ${l.entityType || ''} ${l.purposeCode} ${l.primaryEmail || ''} ${l.primaryPhone || ''} ${l.annualTurnover || ''} ${(l.competitorTags || []).join(' ')} ${l.competitorEvidence || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     if (filters.dateFrom || filters.dateTo) {
@@ -288,8 +299,8 @@ export function LeadMasterView({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
-        <div>
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3 sm:gap-4">
+        <div className="min-w-0 flex-1">
           {activeScope && (
             <p className="text-xs font-medium text-[#5A189A] mb-0.5">
               Scope · {activeScope.name}
@@ -304,7 +315,7 @@ export function LeadMasterView({
               : 'Select leads to re-audit under updated criteria, run additional enrichment, or delete individually or in bulk.'}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {canRun && onReAuditAndEnrichLeads && filtered.length > 0 && (
             <button
               type="button"
@@ -316,10 +327,10 @@ export function LeadMasterView({
                   label: `${filtered.length} filtered lead(s)`,
                 })
               }
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-3.5 py-2.5 sm:py-2 text-xs sm:text-sm font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
               title="Re-evaluate visible leads against current scope gates & criteria, then run additional enrichment on qualifying leads"
             >
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className="w-3.5 h-3.5" />
               Re-Audit &amp; Enrich ({filtered.length})
             </button>
           )}
@@ -328,19 +339,56 @@ export function LeadMasterView({
               type="button"
               disabled={Boolean(bulkEnrichProgress) || Boolean(bulkDeleteProgress)}
               onClick={() => onEnrichPendingLeads(pendingFiltered)}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 text-sm font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-60 whitespace-nowrap"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-60 whitespace-nowrap"
             >
               {bulkEnrichProgress ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   Enriching {bulkEnrichProgress.completed}/{bulkEnrichProgress.total}...
                 </>
               ) : (
                 <>
-                  <Sparkles className="w-4 h-4" />
+                  <Sparkles className="w-3.5 h-3.5" />
                   Enrich Pending ({pendingFiltered.length})
                 </>
               )}
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setViewAllScopes((v) => !v)}
+              className={`w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium rounded-md border whitespace-nowrap ${
+                viewAllScopes
+                  ? 'bg-[#5A189A] text-white border-[#5A189A]'
+                  : 'bg-white text-[#1A1A1A] border-[#E5E7EB] hover:bg-[#F5F6F8]'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              {viewAllScopes ? `All Scopes (${leads.length})` : 'View All Scopes'}
+            </button>
+          )}
+          {isAdmin && canDownload && onDownloadAllScopes && (
+            <button
+              type="button"
+              disabled={exportingAll || leads.length === 0}
+              onClick={async () => {
+                if (exportingAll) return;
+                setExportingAll(true);
+                try {
+                  await onDownloadAllScopes();
+                } finally {
+                  setExportingAll(false);
+                }
+              }}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#1A1A1A] text-white rounded-md hover:bg-[#333333] disabled:opacity-60 whitespace-nowrap"
+            >
+              {exportingAll ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              {exportingAll ? 'Exporting All...' : `Download All Scopes (${leads.length})`}
             </button>
           )}
           {canDownload && (
@@ -356,9 +404,9 @@ export function LeadMasterView({
                   setExporting(false);
                 }
               }}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 sm:py-2 text-sm font-medium border border-[#E5E7EB] bg-white text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-60 whitespace-nowrap"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium border border-[#E5E7EB] bg-white text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-60 whitespace-nowrap"
             >
-              {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
               {exporting ? 'Downloading...' : `Download (${filtered.length})`}
             </button>
           )}
@@ -716,6 +764,19 @@ export function LeadMasterView({
                         {lead.domain}
                         {lead.city ? ` · ${lead.city}` : ''}
                       </div>
+                      {lead.competitorTags && lead.competitorTags.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {lead.competitorTags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-[#FFFBEB] text-[#B45309] border border-[#F59E0B]/40 rounded"
+                            >
+                              <Swords className="w-2.5 h-2.5 shrink-0" />
+                              Works with: {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div className="flex flex-col items-end gap-1 shrink-0">
@@ -913,7 +974,7 @@ export function LeadMasterView({
                   <tr
                     key={lead.leadId}
                     onClick={() => onSelectLead(lead)}
-                    className={`cursor-pointer transition-colors ${
+                    className={`align-top cursor-pointer transition-colors ${
                       isSelected ? 'bg-[#FAF8FD]' : 'hover:bg-[#F9FAFB]'
                     }`}
                   >
@@ -926,15 +987,28 @@ export function LeadMasterView({
                         aria-label={`Select ${lead.companyName}`}
                         checked={isSelected}
                         onChange={() => toggleLeadSelection(lead.leadId)}
-                        className="h-4 w-4 rounded border-[#D1D5DB] text-[#5A189A] focus:ring-[#5A189A] cursor-pointer"
+                        className="mt-0.5 h-4 w-4 rounded border-[#D1D5DB] text-[#5A189A] focus:ring-[#5A189A] cursor-pointer"
                       />
                     </td>
-                    <td className="py-3 px-3">
-                      <div className="font-semibold text-[#1A1A1A]">{lead.companyName}</div>
+                    <td className="py-3 px-3 min-w-[200px] max-w-[260px]">
+                      <div className="font-semibold text-[#1A1A1A] break-words">{lead.companyName}</div>
                       <div className="text-xs font-mono text-[#5C6470]">
                         {lead.domain}
                         {lead.city ? ` · ${lead.city}` : ''}
                       </div>
+                      {lead.competitorTags && lead.competitorTags.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {lead.competitorTags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold bg-[#FFFBEB] text-[#B45309] border border-[#F59E0B]/40 rounded"
+                            >
+                              <Swords className="w-2.5 h-2.5 shrink-0" />
+                              Works with: {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-3 text-xs font-mono max-w-[210px]">
                       <div className="text-[#1A1A1A] truncate" title={lead.primaryEmail || ''}>

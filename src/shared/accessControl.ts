@@ -1,19 +1,29 @@
 import type {
   AccessGrantRecord,
   AccessGrantRole,
+  AccessRightLevel,
   UserType,
 } from './types.ts';
 
 const EMAIL_ID_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
-const USER_TYPE_ORDER: readonly UserType[] = ['super_admin', 'tech', 'business'];
+const USER_TYPE_ORDER: readonly UserType[] = ['super_admin', 'business'];
 
 export type GranularRightKey =
   | 'view'
   | 'run'
   | 'download'
-  | 'tech'
   | 'scope_admin'
   | 'super_admin';
+
+export function resolveAccessRightLevel(
+  grant: Pick<AccessGrantRecord, 'role' | 'canRun' | 'canDownload'> | null | undefined,
+): AccessRightLevel {
+  if (!grant) return 'read_only';
+  if (grant.role === 'admin' || grant.role === 'operator' || grant.canRun) {
+    return 'full';
+  }
+  return 'read_only';
+}
 
 export interface ReconcileAccessGrantInput {
   email: string;
@@ -37,6 +47,7 @@ export interface ReconcileAccessGrantInput {
   canView?: boolean;
   canRun?: boolean;
   canDownload?: boolean;
+  accessLevel?: AccessRightLevel;
   grantRights?: GranularRightKey[];
   revokeRights?: GranularRightKey[];
 }
@@ -93,30 +104,14 @@ function sanitizeScopeIdList(list: unknown, maxItems = 50): string[] {
 }
 
 export function sanitizeUserTypeList(
-  raw: unknown,
+  _raw: unknown,
   isSuperAdmin: boolean,
-  fallbackPrimary?: UserType,
+  _fallbackPrimary?: UserType,
 ): UserType[] {
   if (isSuperAdmin) {
-    return ['super_admin', 'tech', 'business'];
+    return ['super_admin', 'business'];
   }
-  const picked = new Set<UserType>();
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (item === 'tech' || item === 'business') {
-        picked.add(item);
-      }
-    }
-  }
-  if (picked.size === 0) {
-    if (fallbackPrimary === 'tech') {
-      picked.add('tech');
-      picked.add('business');
-    } else {
-      picked.add('business');
-    }
-  }
-  return USER_TYPE_ORDER.filter((t) => t !== 'super_admin' && picked.has(t));
+  return ['business'];
 }
 
 /**
@@ -246,11 +241,31 @@ export function reconcileAccessGrant(
     }
   }
 
+  // Apply simplified 2-level access rights if accessLevel is explicitly provided
+  if (incoming.accessLevel === 'full') {
+    if (!isSuperAdmin && role === 'viewer') {
+      role = 'operator';
+    }
+    canView = true;
+    canRun = true;
+    canDownload = true;
+  } else if (incoming.accessLevel === 'read_only') {
+    if (!isSuperAdmin) {
+      role = 'viewer';
+      canView = true;
+      canRun = false;
+      canDownload = false;
+    }
+  }
+
   // Apply explicit granular grantRights then revokeRights (take supersedes give on conflict)
   if (grantSet.has('view')) canView = true;
   if (grantSet.has('run')) {
     canRun = true;
     canView = true;
+    if (incoming.accessLevel === undefined && !revokeSet.has('download')) {
+      canDownload = true;
+    }
   }
   if (grantSet.has('download')) {
     canDownload = true;
@@ -258,7 +273,15 @@ export function reconcileAccessGrant(
   }
 
   if (revokeSet.has('download')) canDownload = false;
-  if (revokeSet.has('run')) canRun = false;
+  if (revokeSet.has('run')) {
+    canRun = false;
+    if (
+      incoming.accessLevel === 'read_only' ||
+      (incoming.canDownload === undefined && !grantSet.has('download'))
+    ) {
+      canDownload = false;
+    }
+  }
   if (revokeSet.has('view')) {
     canView = false;
     canRun = false;
@@ -275,6 +298,9 @@ export function reconcileAccessGrant(
     } else if (incoming.canRun === false || revokeSet.has('run')) {
       role = 'viewer';
       canRun = false;
+      if (incoming.canDownload === undefined && !grantSet.has('download')) {
+        canDownload = false;
+      }
     } else {
       // Active Scope Admin always includes View, Run, Download
       canView = true;
@@ -289,16 +315,20 @@ export function reconcileAccessGrant(
       canRun = false;
       canDownload = false;
       role = 'viewer';
+    } else if (canRun) {
+      role = 'operator';
     } else {
-      if (canRun) {
-        role = 'operator';
-      } else if (role === 'operator') {
-        role = 'viewer';
+      role = 'viewer';
+      if (
+        incoming.accessLevel === 'read_only' ||
+        (incoming.canDownload === undefined && !grantSet.has('download'))
+      ) {
+        canDownload = false;
       }
     }
   }
 
-  // 3. Resolve User Type & Switchable Roles
+  // 3. Resolve Persona Views (2 personas only: Super Admin View + Business View; no Tech view)
   let allowedUserTypes: UserType[];
   let userType: UserType;
 
@@ -309,43 +339,10 @@ export function reconcileAccessGrant(
     canRun = true;
     canDownload = true;
     userType = 'super_admin';
-    allowedUserTypes = ['super_admin', 'tech', 'business'];
+    allowedUserTypes = ['super_admin', 'business'];
   } else {
-    const baseTypes: UserType[] =
-      incoming.allowedUserTypes !== undefined
-        ? sanitizeUserTypeList(incoming.allowedUserTypes, false, incoming.userType)
-        : mode === 'merge' && prev
-          ? sanitizeUserTypeList(
-              prev.allowedUserTypes,
-              false,
-              incoming.userType ?? (prev.userType === 'tech' ? 'tech' : 'business'),
-            )
-          : sanitizeUserTypeList(undefined, false, incoming.userType);
-
-    const typeSet = new Set<UserType>(baseTypes.filter((t) => t !== 'super_admin'));
-
-    if (incoming.userType === 'tech') {
-      typeSet.add('tech');
-    } else if (incoming.userType === 'business' && incoming.allowedUserTypes === undefined) {
-      // Explicitly switching userType to 'business' without specifying allowedUserTypes supersedes 'tech'
-      typeSet.delete('tech');
-      typeSet.add('business');
-    }
-
-    if (grantSet.has('tech')) {
-      typeSet.add('tech');
-    }
-    if (revokeSet.has('tech')) {
-      typeSet.delete('tech');
-      typeSet.add('business');
-    }
-
-    if (typeSet.size === 0) {
-      typeSet.add('business');
-    }
-
-    allowedUserTypes = USER_TYPE_ORDER.filter((t) => t !== 'super_admin' && typeSet.has(t));
-    userType = allowedUserTypes.includes('tech') ? 'tech' : 'business';
+    userType = 'business';
+    allowedUserTypes = USER_TYPE_ORDER.filter((t) => t !== 'super_admin');
   }
 
   // 4. Resolve Scope Assignments (with logical add/remove superseding)
@@ -387,9 +384,10 @@ export function reconcileAccessGrant(
   };
 }
 
-function formatRoleTitle(g: Pick<ReconciledAccessGrant, 'role' | 'allScopes'>): string {
-  if (g.role === 'admin') return g.allScopes ? 'Super Admin (All Scopes)' : 'Scope Admin';
-  return g.role === 'operator' ? 'Scope Operator' : 'Scope Viewer';
+function formatRoleTitle(g: Pick<ReconciledAccessGrant, 'role' | 'allScopes' | 'canRun' | 'canDownload'>): string {
+  if (g.role === 'admin' && g.allScopes) return 'Super Admin (Full Access · All Scopes)';
+  const level = resolveAccessRightLevel(g);
+  return level === 'full' ? 'Business User (Full Access)' : 'Business User (Read-Only Access)';
 }
 
 /**
@@ -406,18 +404,12 @@ export function diffAccessRights(
   if (!existing) {
     const given: string[] = [formatRoleTitle(next)];
     if (next.userType === 'super_admin') {
-      given.push('All 3 Roles (Super Admin / Tech / Business)');
-    } else if (next.allowedUserTypes.includes('tech')) {
-      given.push(
-        next.allowedUserTypes.includes('business')
-          ? 'Tech User + Business User (Code & Live App)'
-          : 'Tech User (Code & Chat)',
-      );
+      given.push('Super Admin + Business View Switcher');
     } else {
-      given.push('Business User (Live App + Add/Run New Scopes)');
+      given.push('Business View');
     }
     if (next.canView) given.push('View');
-    if (next.canRun) given.push('Run');
+    if (next.canRun) given.push('Run & Edit');
     if (next.canDownload) given.push('Download');
     if (next.allScopes) {
       given.push('All Scopes');
@@ -450,12 +442,12 @@ export function diffAccessRights(
   if (!prev.isActive && next.isActive) given.push('Active Access (Resumed)');
   else if (prev.isActive && !next.isActive) taken.push('Active Access (Paused)');
 
-  // Role change
+  // Role / Right Level change
   const prevRoleTitle = formatRoleTitle(prev);
   const nextRoleTitle = formatRoleTitle(next);
   if (prevRoleTitle !== nextRoleTitle) {
     const rank = (g: ReconciledAccessGrant) =>
-      g.role === 'admin' ? (g.allScopes ? 4 : 3) : g.role === 'operator' ? 2 : 1;
+      g.role === 'admin' && g.allScopes ? 3 : resolveAccessRightLevel(g) === 'full' ? 2 : 1;
     if (rank(next) > rank(prev)) {
       given.push(nextRoleTitle);
     } else {
@@ -465,16 +457,10 @@ export function diffAccessRights(
     kept.push(nextRoleTitle);
   }
 
-  // Persona / Code rights
-  const prevHasTech = prev.allowedUserTypes.includes('tech');
-  const nextHasTech = next.allowedUserTypes.includes('tech');
-  if (!prevHasTech && nextHasTech) given.push('Tech / Code Edit Right');
-  else if (prevHasTech && !nextHasTech) taken.push('Tech / Code Edit Right');
-
   const prevHasSuper = prev.allowedUserTypes.includes('super_admin');
   const nextHasSuper = next.allowedUserTypes.includes('super_admin');
-  if (!prevHasSuper && nextHasSuper) given.push('Super Admin Persona');
-  else if (prevHasSuper && !nextHasSuper) taken.push('Super Admin Persona');
+  if (!prevHasSuper && nextHasSuper) given.push('Super Admin View');
+  else if (prevHasSuper && !nextHasSuper) taken.push('Super Admin View');
 
   // Granular flags
   const flagChecks: Array<{ key: 'canView' | 'canRun' | 'canDownload'; label: string }> = [

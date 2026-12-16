@@ -4,6 +4,11 @@ import {
   looksLikeBareInstitutionName,
   scopeExplicitlyTargetsMediaPublishers,
 } from '../src/shared/scopeMode.ts';
+import {
+  detectCompetitorMentionsInEvidence,
+  mergeCompetitorTags,
+  parseCompetitorEntry,
+} from '../src/shared/competitors.ts';
 import type {
   AiEvaluationMode,
   CrawledPageData,
@@ -16,6 +21,7 @@ import {
   looksLikeArticleOrEditorialUrl,
 } from './domain.ts';
 import { extractJsonFromModelText, generateWithModelPolicy, Type } from './gemini.ts';
+import { logTechEvent } from './techLogger.ts';
 
 const AUDIT_SCHEMA = {
   type: Type.OBJECT,
@@ -46,6 +52,15 @@ const AUDIT_SCHEMA = {
     rationale: { type: Type.STRING, description: 'Concise 2-3 sentence qualification summary.' },
     estimatedTicketUsd: { type: Type.NUMBER, description: 'Estimated average monthly/project invoice in USD.' },
     estimatedHeadcount: { type: Type.INTEGER, description: 'Estimated team size / FTE count.' },
+    workingWithCompetitors: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Names from the configured Competitor Watchlist detected on crawled pages (integrations, partnerships, badges, powered-by). Empty if none.',
+    },
+    competitorEvidenceNote: {
+      type: Type.STRING,
+      description: 'Short factual evidence snippet explaining how this lead works with any detected competitor, or empty string.',
+    },
   },
   required: [
     'icpSegment',
@@ -605,9 +620,13 @@ export async function evaluateLeadGates(params: {
   entityLabel?: string;
   targetAudiences?: string[];
   evaluatorPromptContext?: string;
+  competitors?: string[];
+  existingCompetitorTags?: string[];
+  existingCompetitorEvidence?: string;
   modelPolicy?: Partial<ModelPolicyConfig>;
   fallbackApiKey?: string;
 }): Promise<EvaluatedGateAudit> {
+  const startedAt = Date.now();
   const aiMode: AiEvaluationMode = params.aiMode || 'lite_hybrid';
   const activeRules = getActiveRules(params.activeRules || []);
   const scopeModeInput = {
@@ -632,6 +651,36 @@ export async function evaluateLeadGates(params: {
     }),
   );
 
+  // Deterministic competitor watchlist check across crawled evidence + existing candidate tags
+  const deterministicComp = detectCompetitorMentionsInEvidence({
+    competitors: params.competitors || [],
+    pages: params.pages,
+    domain: params.domain,
+    companyName: params.companyName,
+  });
+  const baseCompetitorTags = mergeCompetitorTags(
+    params.existingCompetitorTags,
+    deterministicComp.matchedTags,
+  );
+  const baseCompetitorEvidence =
+    deterministicComp.evidence || (params.existingCompetitorEvidence || '').trim();
+
+  const attachCompetitorInfo = (
+    audit: EvaluatedGateAudit,
+    aiTags?: string[],
+    aiEvidence?: string,
+  ): EvaluatedGateAudit => {
+    const mergedTags = mergeCompetitorTags(baseCompetitorTags, aiTags);
+    const evidence = (
+      [baseCompetitorEvidence, (aiEvidence || '').trim()].filter(Boolean).join(' | ') || ''
+    ).slice(0, 420);
+    return {
+      ...audit,
+      ...(mergedTags.length > 0 ? { competitorTags: mergedTags } : {}),
+      ...(evidence ? { competitorEvidence: evidence } : {}),
+    };
+  };
+
   // Layer 1: Deterministic pre-screen in lite_hybrid, empty-page, non-entity article/editorial, or person-only institution rejection
   if (
     aiMode === 'lite_hybrid' ||
@@ -654,7 +703,23 @@ export async function evaluateLeadGates(params: {
       evaluatorPromptContext: params.evaluatorPromptContext,
       activeRules,
     });
-    if (pre) return pre;
+    if (pre) {
+      const enrichedPre = attachCompetitorInfo(pre);
+      logTechEvent({
+        subsystem: 'service',
+        source: 'evaluator.evaluateLeadGates',
+        message: `Pre-screen ${enrichedPre.qualificationTier} for ${params.domain}`,
+        durationMs: Date.now() - startedAt,
+        scopeId: params.scopeId,
+        domain: params.domain,
+        details: {
+          layer: enrichedPre.evaluationLayer,
+          tier: enrichedPre.qualificationTier,
+          competitorTags: enrichedPre.competitorTags,
+        },
+      });
+      return enrichedPre;
+    }
   }
 
   // Layer 2: Structured AI Audit
@@ -708,6 +773,14 @@ export async function evaluateLeadGates(params: {
       ? `\nTarget Audience Categories: ${params.targetAudiences.join(', ')}`
       : '';
 
+  const competitorNames = (params.competitors || [])
+    .map((c) => parseCompetitorEntry(c)?.name)
+    .filter((n): n is string => Boolean(n));
+  const competitorSection =
+    competitorNames.length > 0
+      ? `\nCOMPETITOR WATCHLIST (Identify if this lead already uses, integrates with, partners with, or is listed as a client of any of these competitors):\n${competitorNames.map((n) => `- ${n}`).join('\n')}\n`
+      : '';
+
   const prompt = `Evaluate ${targeting.isPersonOnly ? 'individual person lead' : 'target'} "${params.companyName}" (${params.domain}) for Harvesting Scope: "${
     params.scopeName || 'Cross-Border Digital Exporters'
   }".
@@ -718,7 +791,7 @@ Scope Instructions: ${
     (targeting.isPersonOnly
       ? 'Verify whether this named individual belongs to the requested person categories, satisfies active gates and proof signals, and has zero active exclusions.'
       : 'Verify whether this organization matches the target criteria, ordered gates, proof signals, and has zero active exclusions.')
-  }${customScopeNote}${personOnlyNote}
+  }${customScopeNote}${personOnlyNote}${competitorSection}
 
 ACTIVE TARGET ICP SEGMENTS:
 ${icpRules.map((r) => `- ${r.code}: ${r.name} — ${r.description}`).join('\n') || '- ICP-01: Primary Target Profile'}
@@ -764,6 +837,8 @@ Return strictly valid JSON matching the schema with factual citations from the e
     rationale?: string;
     estimatedTicketUsd?: number;
     estimatedHeadcount?: number;
+    workingWithCompetitors?: string[];
+    competitorEvidenceNote?: string;
   };
 
   try {
@@ -856,16 +931,50 @@ Return strictly valid JSON matching the schema with factual citations from the e
     ? Math.max(0, Math.round(Number(parsed.estimatedHeadcount)))
     : 0;
 
-  return {
-    ...assigned,
-    icpSegment: String(parsed.icpSegment || 'UNCLASSIFIED').slice(0, 75),
-    citations: (Array.isArray(parsed.citations) ? parsed.citations : [])
-      .map((c) => String(c).slice(0, 320))
-      .slice(0, 20),
-    rationale: String(parsed.rationale || 'Structured gate audit completed.').slice(0, 1800),
-    evaluationLayer: 'ai_structured_audit',
-    estimatedTicketUsd: safeTicket,
-    estimatedHeadcount: safeHeadcount,
-    modelMeta: result.modelMeta,
-  };
+  const allowedCompMap = new Map<string, string>(
+    competitorNames.map((n) => [n.toLowerCase(), n]),
+  );
+  const aiCompetitorTags = (Array.isArray(parsed.workingWithCompetitors) ? parsed.workingWithCompetitors : [])
+    .map((raw) => {
+      const clean = String(raw || '').trim();
+      if (!clean) return '';
+      if (allowedCompMap.size === 0) return clean;
+      return allowedCompMap.get(clean.toLowerCase()) || '';
+    })
+    .filter(Boolean);
+
+  const finalAudit = attachCompetitorInfo(
+    {
+      ...assigned,
+      icpSegment: String(parsed.icpSegment || 'UNCLASSIFIED').slice(0, 75),
+      citations: (Array.isArray(parsed.citations) ? parsed.citations : [])
+        .map((c) => String(c).slice(0, 320))
+        .slice(0, 20),
+      rationale: String(parsed.rationale || 'Structured gate audit completed.').slice(0, 1800),
+      evaluationLayer: 'ai_structured_audit',
+      estimatedTicketUsd: safeTicket,
+      estimatedHeadcount: safeHeadcount,
+      modelMeta: result.modelMeta,
+    },
+    aiCompetitorTags,
+    parsed.competitorEvidenceNote,
+  );
+
+  logTechEvent({
+    subsystem: 'service',
+    source: 'evaluator.evaluateLeadGates',
+    message: `AI audit ${finalAudit.qualificationTier} (${finalAudit.icpSegment}) for ${params.domain}`,
+    durationMs: Date.now() - startedAt,
+    scopeId: params.scopeId,
+    domain: params.domain,
+    details: {
+      tier: finalAudit.qualificationTier,
+      icpSegment: finalAudit.icpSegment,
+      exclusions: finalAudit.triggeredExclusions,
+      competitorTags: finalAudit.competitorTags,
+      model: finalAudit.modelMeta?.activeModel,
+    },
+  });
+
+  return finalAudit;
 }

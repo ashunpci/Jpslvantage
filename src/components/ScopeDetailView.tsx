@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatShortDateTime } from '../lib/firestoreStore.ts';
 import { apiFetchJson } from '../lib/safeJson.ts';
 import { ALL_BUILTIN_SOURCE_IDS, BUILTIN_DISCOVERY_SOURCES } from '../shared/catalog.ts';
@@ -22,7 +22,12 @@ import {
   computeBulkDeleteSummary,
   selectLeadsForScopeRun,
 } from '../shared/leadOperations.ts';
-import { evaluateScopeQualityDeterministic } from '../shared/scopeQuality.ts';
+import {
+  allocateUniqueRuleCode,
+  evaluateScopeQualityDeterministic,
+  findMatchingRuleForUpdate,
+  normalizeSourceUrlKey,
+} from '../shared/scopeQuality.ts';
 import type {
   AiEvaluationMode,
   AiScopeBlueprint,
@@ -42,6 +47,7 @@ import type {
   ScopeStatus,
   UrlFilterState,
 } from '../shared/types.ts';
+import { CompetitorsInput } from './CompetitorsInput.tsx';
 import { ScopeQualityPanel } from './ScopeQualityPanel.tsx';
 import { TargetAudienceMultiSelect } from './TargetAudienceMultiSelect.tsx';
 
@@ -199,6 +205,7 @@ export function ScopeDetailView({
       ? scope.targetAudiences
       : ['Businesses (B2B Companies)'],
   );
+  const [competitors, setCompetitors] = useState<string[]>(scope?.competitors || []);
   const [maxLeadsPerRun, setMaxLeadsPerRun] = useState(Math.max(10, scope?.maxLeadsPerRun || 100));
   const [concurrency, setConcurrency] = useState(scope?.concurrency || 5);
   const [autoEnrichTier1And2, setAutoEnrichTier1And2] = useState(
@@ -257,6 +264,7 @@ export function ScopeDetailView({
   const [liveQualityAudit, setLiveQualityAudit] = useState<ScopeQualityAuditReport | null>(null);
   const [postSaveAudit, setPostSaveAudit] = useState<ScopeQualityAuditReport | null>(null);
   const [checkingQuality, setCheckingQuality] = useState(false);
+  const suppressAuditResetRef = useRef(false);
 
   useEffect(() => {
     if (!scope) return;
@@ -272,6 +280,7 @@ export function ScopeDetailView({
         ? scope.targetAudiences
         : ['Businesses (B2B Companies)'],
     );
+    setCompetitors(scope.competitors || []);
     setMaxLeadsPerRun(Math.max(10, scope.maxLeadsPerRun || 100));
     setConcurrency(scope.concurrency || 5);
     setAutoEnrichTier1And2(scope.autoEnrichTier1And2);
@@ -369,8 +378,9 @@ export function ScopeDetailView({
     ],
   );
 
-  // Clear stale live config audit when core config inputs change
+  // Clear stale live config audit when core config inputs change (unless an automated apply/save is in progress)
   useEffect(() => {
+    if (suppressAuditResetRef.current) return;
     setLiveQualityAudit(null);
   }, [
     name,
@@ -599,6 +609,7 @@ export function ScopeDetailView({
         enableSearchGrounding: nextGrounding,
         dailyEmailTarget,
         targetAudiences,
+        competitors,
         enabledSources: scope.enabledSources ?? [],
       });
       setSavedMsg('Scope saved. Evaluating daily target-audience effectiveness...');
@@ -685,6 +696,7 @@ export function ScopeDetailView({
     const nextGrounding = u.enableSearchGrounding ?? enableSearchGrounding;
     const nextEnabledSources = u.enabledSources ?? (scope.enabledSources ?? []);
 
+    suppressAuditResetRef.current = true;
     if (u.description !== undefined) setDescription(nextDescription);
     if (u.targetDomain !== undefined) setTargetDomain(nextTargetDomain);
     if (u.evaluatorPromptContext !== undefined) setEvaluatorPromptContext(nextEvaluatorCtx);
@@ -699,7 +711,7 @@ export function ScopeDetailView({
     setSaving(true);
     setSavedMsg('');
     try {
-      // 1. Persist updated scope fields
+      // 1. Persist updated scope fields (including built-in enabledSources)
       await onUpdateScope(scope.scopeId, {
         name: name.trim() || scope.name,
         description: nextDescription,
@@ -718,17 +730,25 @@ export function ScopeDetailView({
         enabledSources: nextEnabledSources,
       });
 
-      // 2. Remove broken / unreachable custom source URLs if selected
+      // 2. Remove broken / unreachable custom source URLs using canonical URL & name matching
       const removeKeys = new Set(
-        plan.customSourceUrlsToRemove.map((r) =>
-          r.endpointUrl.trim().toLowerCase().replace(/\/+$/, ''),
-        ),
+        plan.customSourceUrlsToRemove
+          .map((r) => normalizeSourceUrlKey(r.endpointUrl))
+          .filter(Boolean),
       );
-      if (removeKeys.size > 0 && onDeleteCustomSource) {
+      const removeNames = new Set(
+        plan.customSourceUrlsToRemove
+          .map((r) => String(r.name || '').trim().toLowerCase())
+          .filter(Boolean),
+      );
+      const removedSourceIds = new Set<string>();
+      if ((removeKeys.size > 0 || removeNames.size > 0) && onDeleteCustomSource) {
         for (const cs of scopedCustomSources) {
-          const csKey = (cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-          if (csKey && removeKeys.has(csKey)) {
+          const csKey = normalizeSourceUrlKey(cs.endpointUrl);
+          const csName = String(cs.name || '').trim().toLowerCase();
+          if ((csKey && removeKeys.has(csKey)) || (csName && removeNames.has(csName))) {
             await onDeleteCustomSource(cs.sourceId);
+            removedSourceIds.add(cs.sourceId);
           }
         }
       }
@@ -736,34 +756,49 @@ export function ScopeDetailView({
       // 3. Add newly verified working custom source URLs
       const existingUrlKeys = new Set(
         scopedCustomSources
-          .filter(
-            (cs) =>
-              !removeKeys.has((cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '')),
-          )
-          .map((cs) => (cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '')),
+          .filter((cs) => !removedSourceIds.has(cs.sourceId))
+          .map((cs) => normalizeSourceUrlKey(cs.endpointUrl))
+          .filter(Boolean),
       );
+      const addedSourcesForAudit: Array<{
+        name: string;
+        endpointUrl: string;
+        accessPattern: CustomAccessPattern;
+        enabled: boolean;
+      }> = [];
       if (plan.customSourcesToAdd.length > 0 && onSaveCustomSource) {
         for (const s of plan.customSourcesToAdd) {
-          const key = s.endpointUrl.trim().toLowerCase().replace(/\/+$/, '');
+          const key = normalizeSourceUrlKey(s.endpointUrl);
           if (!key || existingUrlKeys.has(key)) continue;
           existingUrlKeys.add(key);
+          const accessPattern = s.accessPattern || 'SSR_HTML';
           await onSaveCustomSource({
             scopeId: scope.scopeId,
             name: s.name,
-            accessPattern: s.accessPattern || 'SSR_HTML',
+            accessPattern,
             endpointUrl: s.endpointUrl,
+            enabled: true,
+          });
+          addedSourcesForAudit.push({
+            name: s.name,
+            endpointUrl: s.endpointUrl,
+            accessPattern,
             enabled: true,
           });
         }
       }
 
-      // 4. Apply existing rule updates (e.g., moving excess GATE rules to SIGNAL)
-      const ruleUpdateByCode = new Map(
-        plan.rulesToUpdate.map((ru) => [ru.code.trim().toUpperCase(), ru]),
-      );
-      if (ruleUpdateByCode.size > 0 && onSaveRule) {
+      // 4. Apply existing rule updates (resilient code/alias/name matching so gates always update)
+      const updatesByRuleId = new Map<string, (typeof plan.rulesToUpdate)[number]>();
+      for (const ru of plan.rulesToUpdate) {
+        const matched = findMatchingRuleForUpdate(scopedRules, ru);
+        if (matched && !updatesByRuleId.has(matched.ruleId)) {
+          updatesByRuleId.set(matched.ruleId, ru);
+        }
+      }
+      if (updatesByRuleId.size > 0 && onSaveRule) {
         for (const existingRule of scopedRules) {
-          const upd = ruleUpdateByCode.get(existingRule.code.trim().toUpperCase());
+          const upd = updatesByRuleId.get(existingRule.ruleId);
           if (!upd) continue;
           await onSaveRule({
             ...existingRule,
@@ -776,21 +811,26 @@ export function ScopeDetailView({
         }
       }
 
-      // 5. Add new recommended rules
-      const existingRuleCodes = new Set(
-        scopedRules.map((r) => r.code.trim().toUpperCase()),
+      // 5. Add new recommended rules (auto-allocate unique code on collision instead of dropping)
+      const usedRuleCodes = new Set(
+        scopedRules.map((r) => String(r.code || '').trim().toUpperCase()).filter(Boolean),
       );
       let nextSortOrder =
         scopedRules.reduce((max, r) => Math.max(max, r.sortOrder || 0), 0) + 10;
+      const addedRulesForAudit: Array<{
+        category: GateRuleCategory;
+        code: string;
+        name: string;
+        description: string;
+        enabled: boolean;
+      }> = [];
       if (plan.rulesToAdd.length > 0 && onSaveRule) {
         for (const nr of plan.rulesToAdd) {
-          const codeKey = nr.code.trim().toUpperCase();
-          if (existingRuleCodes.has(codeKey)) continue;
-          existingRuleCodes.add(codeKey);
+          const allocatedCode = allocateUniqueRuleCode(nr.category, nr.code, usedRuleCodes);
           await onSaveRule({
             scopeId: scope.scopeId,
             category: nr.category,
-            code: nr.code,
+            code: allocatedCode,
             name: nr.name,
             description: nr.description,
             purposeCode: nr.purposeCode || '',
@@ -800,6 +840,13 @@ export function ScopeDetailView({
             isBuiltIn: false,
             isDeleted: false,
           });
+          addedRulesForAudit.push({
+            category: nr.category,
+            code: allocatedCode,
+            name: nr.name,
+            description: nr.description,
+            enabled: nr.enabled !== false,
+          });
           nextSortOrder += 10;
         }
       }
@@ -808,10 +855,7 @@ export function ScopeDetailView({
       setCriteriaChanged(true);
       const nextCustomSources = [
         ...scopedCustomSources
-          .filter(
-            (cs) =>
-              !removeKeys.has((cs.endpointUrl || '').trim().toLowerCase().replace(/\/+$/, '')),
-          )
+          .filter((cs) => !removedSourceIds.has(cs.sourceId))
           .map((cs) => ({
             name: cs.name,
             endpointUrl: cs.endpointUrl,
@@ -819,17 +863,12 @@ export function ScopeDetailView({
             manualListText: cs.manualListText,
             enabled: cs.enabled,
           })),
-        ...plan.customSourcesToAdd.map((s) => ({
-          name: s.name,
-          endpointUrl: s.endpointUrl,
-          accessPattern: s.accessPattern || 'SSR_HTML',
-          enabled: true,
-        })),
+        ...addedSourcesForAudit,
       ];
 
       const nextRules = [
         ...scopedRules.map((r) => {
-          const upd = ruleUpdateByCode.get(r.code.trim().toUpperCase());
+          const upd = updatesByRuleId.get(r.ruleId);
           return {
             category: upd?.newCategory ?? r.category,
             code: r.code,
@@ -838,13 +877,7 @@ export function ScopeDetailView({
             enabled: upd?.enabled ?? r.enabled,
           };
         }),
-        ...plan.rulesToAdd.map((nr) => ({
-          category: nr.category,
-          code: nr.code,
-          name: nr.name,
-          description: nr.description,
-          enabled: nr.enabled !== false,
-        })),
+        ...addedRulesForAudit,
       ];
 
       setSavedMsg('Recommended improvements applied. Re-evaluating daily effectiveness...');
@@ -862,14 +895,26 @@ export function ScopeDetailView({
           enabledSources: nextEnabledSources,
           customSources: nextCustomSources,
           rules: nextRules,
-          dailyEmailTarget,
+          dailyEmailTarget: nextDailyEmailTarget,
         },
         markPostSave,
       );
-      setSavedMsg('Recommended improvements saved & re-evaluated.');
-      setTimeout(() => setSavedMsg(''), 4000);
+      const summaryTokens: string[] = [];
+      if (addedSourcesForAudit.length > 0) summaryTokens.push(`+${addedSourcesForAudit.length} source(s)`);
+      if (removedSourceIds.size > 0) summaryTokens.push(`-${removedSourceIds.size} broken source(s)`);
+      if (addedRulesForAudit.length > 0) summaryTokens.push(`+${addedRulesForAudit.length} rule(s)`);
+      if (updatesByRuleId.size > 0) summaryTokens.push(`${updatesByRuleId.size} gate(s) updated`);
+      setSavedMsg(
+        summaryTokens.length > 0
+          ? `Recommended improvements saved (${summaryTokens.join(', ')}) & re-evaluated.`
+          : 'Recommended improvements saved & re-evaluated.',
+      );
+      setTimeout(() => setSavedMsg(''), 4500);
     } finally {
       setSaving(false);
+      setTimeout(() => {
+        suppressAuditResetRef.current = false;
+      }, 1200);
     }
   };
 
@@ -949,6 +994,7 @@ export function ScopeDetailView({
 
   const handleApplyAiDraft = async () => {
     if (!aiDraft || !onApplyAiRecommendations) return;
+    suppressAuditResetRef.current = true;
     setApplyingAi(true);
     setSuggestError('');
     try {
@@ -1066,6 +1112,9 @@ export function ScopeDetailView({
       setSuggestError(err instanceof Error ? err.message : 'Could not apply recommendations.');
     } finally {
       setApplyingAi(false);
+      setTimeout(() => {
+        suppressAuditResetRef.current = false;
+      }, 1200);
     }
   };
 
@@ -1980,6 +2029,12 @@ export function ScopeDetailView({
                 </span>
               </label>
             </div>
+
+            <CompetitorsInput
+              value={competitors}
+              onChange={setCompetitors}
+              disabled={!isAdmin}
+            />
 
             <label className="block space-y-1">
               <span className="text-xs font-medium text-[#5C6470]">

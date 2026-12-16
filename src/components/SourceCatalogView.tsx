@@ -1,6 +1,5 @@
 import {
   Check,
-  CopyPlus,
   FlaskConical,
   Globe,
   List,
@@ -124,50 +123,15 @@ export function SourceCatalogView({
   const [detectedLabel, setDetectedLabel] = useState('');
   const [csEnabled, setCsEnabled] = useState(true);
 
-  // Previous catalogue reuse selection
-  const [selectedReuseIds, setSelectedReuseIds] = useState<string[]>([]);
-  const [importingReuse, setImportingReuse] = useState(false);
-
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState('');
   const [previewCandidates, setPreviewCandidates] = useState<DiscoveredCandidate[]>([]);
   const [saving, setSaving] = useState(false);
 
-  const scopeNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of scopes) map.set(s.scopeId, s.name);
-    return map;
-  }, [scopes]);
-
   const activeBuiltinIds = useMemo(() => {
     if (!scope) return [];
     return (scope.enabledSources || []).filter((id) => ALL_BUILTIN_SOURCE_IDS.includes(id));
   }, [scope]);
-
-  const scopedFingerprints = useMemo(() => {
-    const set = new Set<string>();
-    for (const cs of scopedCustom) {
-      set.add(
-        `${cs.name.trim().toLowerCase()}|${(cs.endpointUrl || '').trim().toLowerCase()}`,
-      );
-    }
-    return set;
-  }, [scopedCustom]);
-
-  // Previous custom sources created in other scopes (deduplicated)
-  const previousCatalogueSources = useMemo(() => {
-    if (!scope) return [];
-    const seen = new Set<string>();
-    const list: CustomSourceRecord[] = [];
-    for (const src of customSources) {
-      if (src.scopeId === scope.scopeId) continue;
-      const fp = `${src.name.trim().toLowerCase()}|${(src.endpointUrl || '').trim().toLowerCase()}|${(src.manualListText || '').trim().slice(0, 80)}`;
-      if (seen.has(fp)) continue;
-      seen.add(fp);
-      list.push(src);
-    }
-    return list;
-  }, [customSources, scope]);
 
   if (!scope) {
     return (
@@ -236,65 +200,6 @@ export function SourceCatalogView({
       );
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to update source.', 'error');
-    }
-  };
-
-  const handleAddPreviousSource = async (src: CustomSourceRecord) => {
-    if (!isAdmin) return;
-    setImportingReuse(true);
-    try {
-      await onSaveCustomSource({
-        scopeId: scope.scopeId,
-        name: src.name,
-        accessPattern: src.accessPattern,
-        endpointUrl: src.endpointUrl || '',
-        jsonArrayPath: src.jsonArrayPath || '',
-        jsonWebsiteField: src.jsonWebsiteField || 'website',
-        jsonNameField: src.jsonNameField || 'name',
-        jsonCityField: src.jsonCityField || 'city',
-        cssLinkSelector: src.cssLinkSelector || 'a[href^="http"]',
-        manualListText: src.manualListText || '',
-        enabled: true,
-      });
-      setSelectedReuseIds((prev) => prev.filter((id) => id !== src.sourceId));
-      onToast?.(`Added "${src.name}" to ${scope.name}.`, 'success');
-    } catch (err) {
-      onToast?.(err instanceof Error ? err.message : 'Failed to add source.', 'error');
-    } finally {
-      setImportingReuse(false);
-    }
-  };
-
-  const handleAddSelectedPrevious = async () => {
-    if (!isAdmin || selectedReuseIds.length === 0) return;
-    const toAdd = previousCatalogueSources.filter((s) => selectedReuseIds.includes(s.sourceId));
-    if (toAdd.length === 0) return;
-    setImportingReuse(true);
-    try {
-      for (const src of toAdd) {
-        await onSaveCustomSource({
-          scopeId: scope.scopeId,
-          name: src.name,
-          accessPattern: src.accessPattern,
-          endpointUrl: src.endpointUrl || '',
-          jsonArrayPath: src.jsonArrayPath || '',
-          jsonWebsiteField: src.jsonWebsiteField || 'website',
-          jsonNameField: src.jsonNameField || 'name',
-          jsonCityField: src.jsonCityField || 'city',
-          cssLinkSelector: src.cssLinkSelector || 'a[href^="http"]',
-          manualListText: src.manualListText || '',
-          enabled: true,
-        });
-      }
-      setSelectedReuseIds([]);
-      onToast?.(
-        `Added ${toAdd.length} saved source${toAdd.length === 1 ? '' : 's'} to ${scope.name}.`,
-        'success',
-      );
-    } catch (err) {
-      onToast?.(err instanceof Error ? err.message : 'Failed to import sources.', 'error');
-    } finally {
-      setImportingReuse(false);
     }
   };
 
@@ -419,8 +324,8 @@ export function SourceCatalogView({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
-        <div>
+      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 sm:gap-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-xl sm:text-2xl font-bold text-[#1A1A1A]">
             All-Phase Lead Source Catalogue
           </h1>
@@ -434,9 +339,8 @@ export function SourceCatalogView({
           onChange={(e) => {
             onSelectScope(e.target.value);
             resetForm();
-            setSelectedReuseIds([]);
           }}
-          className="w-full sm:w-auto sm:min-w-[240px] px-3 py-2.5 sm:py-2 text-sm bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A]"
+          className="w-full sm:w-64 h-9 px-3 text-xs font-medium bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A] shrink-0"
         >
           {scopes.map((s) => (
             <option key={s.scopeId} value={s.scopeId}>
@@ -605,7 +509,7 @@ export function SourceCatalogView({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className={`grid grid-cols-1 ${inputMode === 'url' ? 'md:grid-cols-2' : ''} gap-3`}>
                 <label className="space-y-1">
                   <span className="text-xs font-medium text-[#5C6470]">Source Name</span>
                   <input
@@ -613,7 +517,7 @@ export function SourceCatalogView({
                     placeholder="e.g., Clutch Top Agencies India"
                     value={csName}
                     onChange={(e) => setCsName(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-md focus:outline-none focus:border-[#5A189A]"
+                    className="w-full h-9 px-3 text-sm border border-[#E5E7EB] rounded-md focus:outline-none focus:border-[#5A189A]"
                   />
                 </label>
 
@@ -625,7 +529,7 @@ export function SourceCatalogView({
                       placeholder="https://example.com/partners or sitemap/feed URL"
                       value={csEndpoint}
                       onChange={(e) => setCsEndpoint(e.target.value)}
-                      className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-md focus:outline-none focus:border-[#5A189A]"
+                      className="w-full h-9 px-3 text-sm border border-[#E5E7EB] rounded-md focus:outline-none focus:border-[#5A189A]"
                     />
                   </label>
                 )}
@@ -793,94 +697,6 @@ export function SourceCatalogView({
               </div>
             )}
           </div>
-
-          {/* Reuse Previously Added Sources from Other Scopes */}
-          {isAdmin && previousCatalogueSources.length > 0 && (
-            <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <CopyPlus className="w-4 h-4 text-[#5A189A]" />
-                    <h3 className="text-base font-semibold text-[#1A1A1A]">
-                      Reuse Saved Sources from Other Scopes ({previousCatalogueSources.length})
-                    </h3>
-                  </div>
-                  <p className="text-xs text-[#5C6470] mt-0.5">
-                    Already added a good website URL in another scope? Add it to{' '}
-                    <span className="font-medium text-[#1A1A1A]">{scope.name}</span> in one click.
-                  </p>
-                </div>
-                {selectedReuseIds.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={importingReuse}
-                    onClick={handleAddSelectedPrevious}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    {importingReuse ? 'Adding...' : `Add ${selectedReuseIds.length} Selected`}
-                  </button>
-                )}
-              </div>
-
-              <div className="divide-y divide-[#F0F1F4] border border-[#E5E7EB] rounded-md max-h-60 overflow-y-auto">
-                {previousCatalogueSources.map((src) => {
-                  const fp = `${src.name.trim().toLowerCase()}|${(src.endpointUrl || '').trim().toLowerCase()}`;
-                  const alreadyInScope = scopedFingerprints.has(fp);
-                  const checked = selectedReuseIds.includes(src.sourceId);
-                  const originScopeName = scopeNameById.get(src.scopeId) || 'Other Scope';
-                  return (
-                    <div
-                      key={src.sourceId}
-                      className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-[#F9FAFB]"
-                    >
-                      <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={alreadyInScope}
-                          onChange={() =>
-                            setSelectedReuseIds((prev) =>
-                              prev.includes(src.sourceId)
-                                ? prev.filter((id) => id !== src.sourceId)
-                                : [...prev, src.sourceId],
-                            )
-                          }
-                          className="mt-0.5 accent-[#5A189A]"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-medium text-[#1A1A1A] truncate">{src.name}</div>
-                          <div className="text-[11px] text-[#5C6470] truncate">
-                            From {originScopeName}
-                            {src.endpointUrl
-                              ? ` · ${src.endpointUrl}`
-                              : ` · ${friendlySourceType(src.accessPattern)}`}
-                          </div>
-                        </div>
-                      </label>
-
-                      {alreadyInScope ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#16A34A] shrink-0">
-                          <Check className="w-3.5 h-3.5" />
-                          Added
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={importingReuse}
-                          onClick={() => handleAddPreviousSource(src)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-[#E5E7EB] bg-white text-[#5A189A] rounded hover:bg-[#5A189A]/[0.05] disabled:opacity-40 shrink-0"
-                        >
-                          <Plus className="w-3 h-3" />
-                          Add
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
           {/* Built-In Partner Directories & India Registries (18 Sources) */}
           <div className="bg-white border border-[#E5E7EB] rounded-lg overflow-hidden">

@@ -102,36 +102,23 @@ function readFirestoreStringArray(fields: Record<string, unknown>, key: string):
     .filter(Boolean);
 }
 
-const PERSONA_ORDER: readonly UserType[] = ['super_admin', 'tech', 'business'];
+const PERSONA_ORDER: readonly UserType[] = ['super_admin', 'business'];
 
 function resolveServerAvailableUserTypes(
-  rawAllowed: string[],
+  _rawAllowed: string[],
   isSuperAdmin: boolean,
-  rawUserType: string,
+  _rawUserType: string,
 ): UserType[] {
   if (isSuperAdmin) {
-    return ['super_admin', 'tech', 'business'];
+    return ['super_admin', 'business'];
   }
-  const picked = new Set<UserType>();
-  for (const item of rawAllowed) {
-    if (item === 'tech' || item === 'business') {
-      picked.add(item);
-    }
-  }
-  if (picked.size === 0) {
-    if (rawUserType === 'tech') {
-      picked.add('tech');
-      picked.add('business');
-    } else {
-      picked.add('business');
-    }
-  }
-  return PERSONA_ORDER.filter((t) => t !== 'super_admin' && picked.has(t));
+  return ['business'];
 }
 
 /**
  * Strictly steps down a verified caller's active persona if (and only if) the requested
  * persona is explicitly inside their server-verified `availableUserTypes`.
+ * Legacy 'tech' persona requests normalize cleanly to 'business'.
  * NEVER escalates a caller's permissions beyond their verified grant.
  */
 export function applyServerPersonaStepDown(
@@ -141,23 +128,22 @@ export function applyServerPersonaStepDown(
   if (!baseCaller.authenticated || !requestedPersona || typeof requestedPersona !== 'string') {
     return baseCaller;
   }
-  const normalized = requestedPersona.trim().toLowerCase() as UserType;
-  if (normalized !== 'super_admin' && normalized !== 'tech' && normalized !== 'business') {
+  const rawNormalized = requestedPersona.trim().toLowerCase();
+  const normalized: UserType =
+    rawNormalized === 'super_admin'
+      ? 'super_admin'
+      : rawNormalized === 'business' || rawNormalized === 'tech'
+        ? 'business'
+        : (rawNormalized as UserType);
+
+  if (!PERSONA_ORDER.includes(normalized)) {
     return baseCaller;
   }
   if (!baseCaller.availableUserTypes.includes(normalized)) {
     return baseCaller;
   }
   if (normalized === 'super_admin') {
-    return baseCaller.isSuperAdmin ? baseCaller : baseCaller;
-  }
-  if (normalized === 'tech') {
-    return {
-      ...baseCaller,
-      userType: 'tech',
-      isSuperAdmin: false,
-      canEditCode: true,
-    };
+    return baseCaller;
   }
   // normalized === 'business'
   return {
@@ -212,7 +198,7 @@ export async function verifyWorkspaceCaller(
     const uid = (fbUser?.localId || '').trim();
     if (!email || !uid) return unauthenticatedCaller();
 
-    // 1. Bootstrap Super Admins always have verified Super Admin & all 3 switchable personas
+    // 1. Bootstrap Super Admins always have verified Super Admin + switchable Business View
     if (BOOTSTRAP_SUPER_ADMIN_EMAILS.has(email)) {
       const caller: VerifiedWorkspaceCaller = {
         authenticated: true,
@@ -220,7 +206,7 @@ export async function verifyWorkspaceCaller(
         uid,
         userType: 'super_admin',
         baseUserType: 'super_admin',
-        availableUserTypes: ['super_admin', 'tech', 'business'],
+        availableUserTypes: ['super_admin', 'business'],
         isSuperAdmin: true,
         canEditCode: true,
         role: 'admin',
@@ -296,12 +282,7 @@ export async function verifyWorkspaceCaller(
       isSuperAdmin,
       rawUserType,
     );
-    const userType: UserType = isSuperAdmin
-      ? 'super_admin'
-      : availableUserTypes.includes('tech') &&
-          (rawUserType === 'tech' || !availableUserTypes.includes('business'))
-        ? 'tech'
-        : 'business';
+    const userType: UserType = isSuperAdmin ? 'super_admin' : 'business';
 
     const caller: VerifiedWorkspaceCaller = {
       authenticated: true,
@@ -311,7 +292,7 @@ export async function verifyWorkspaceCaller(
       baseUserType: userType,
       availableUserTypes,
       isSuperAdmin,
-      canEditCode: isSuperAdmin || userType === 'tech',
+      canEditCode: isSuperAdmin,
       role,
       allScopes,
       allowedScopeIds,

@@ -81,7 +81,7 @@ export function SharedFilterBar({
     : runs;
 
   const selectClass =
-    'w-full md:w-auto px-3 py-2.5 md:py-2 text-sm bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A] md:max-w-[220px]';
+    'w-full lg:w-auto h-9 px-3 text-xs sm:text-sm bg-white border border-[#E5E7EB] rounded-md text-[#1A1A1A] focus:outline-none focus:border-[#5A189A] lg:max-w-[220px]';
 
   return (
     <div className="bg-white border border-[#E5E7EB] rounded-lg p-3.5 sm:p-4 space-y-3">
@@ -94,14 +94,14 @@ export function SharedFilterBar({
             value={filters.q}
             onChange={(e) => onUpdate({ q: e.target.value })}
             placeholder={searchPlaceholder}
-            className="w-full pl-9 pr-3 py-2.5 md:py-2 text-sm bg-[#F5F6F8] border border-[#E5E7EB] rounded-md text-[#1A1A1A] placeholder:text-[#8A929E] focus:outline-none focus:border-[#5A189A] focus:bg-white transition-colors"
+            className="w-full h-9 pl-9 pr-3 text-sm bg-[#F5F6F8] border border-[#E5E7EB] rounded-md text-[#1A1A1A] placeholder:text-[#8A929E] focus:outline-none focus:border-[#5A189A] focus:bg-white transition-colors"
           />
         </div>
 
         <button
           type="button"
           onClick={() => setMobileFiltersOpen((v) => !v)}
-          className={`md:hidden inline-flex items-center gap-1.5 px-3 min-h-[42px] text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors ${
+          className={`md:hidden inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors ${
             mobileFiltersOpen || activeFilterCount > 0
               ? 'border-[#5A189A] bg-[#5A189A]/5 text-[#5A189A]'
               : 'border-[#E5E7EB] bg-white text-[#1A1A1A]'
@@ -114,7 +114,7 @@ export function SharedFilterBar({
 
       {/* Collapsible Filter Controls (Always visible on md+) */}
       <div className={`${mobileFiltersOpen ? 'block' : 'hidden'} md:block space-y-3`}>
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:flex md:flex-wrap items-center gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2.5">
           {showScope && scopes.length > 0 && (
             <select
               aria-label="Filter by scope"
@@ -230,28 +230,28 @@ export function SharedFilterBar({
                     type="date"
                     value={filters.dateFrom}
                     onChange={(e) => onUpdate({ dateFrom: e.target.value })}
-                    className="flex-1 sm:flex-initial px-2 py-1.5 sm:py-1 border border-[#E5E7EB] rounded text-xs font-mono text-[#1A1A1A]"
+                    className="flex-1 sm:flex-initial h-8 px-2 border border-[#E5E7EB] rounded text-xs font-mono text-[#1A1A1A] bg-white"
                   />
                   <span className="text-[#5C6470]">to</span>
                   <input
                     type="date"
                     value={filters.dateTo}
                     onChange={(e) => onUpdate({ dateTo: e.target.value })}
-                    className="flex-1 sm:flex-initial px-2 py-1.5 sm:py-1 border border-[#E5E7EB] rounded text-xs font-mono text-[#1A1A1A]"
+                    className="flex-1 sm:flex-initial h-8 px-2 border border-[#E5E7EB] rounded text-xs font-mono text-[#1A1A1A] bg-white"
                   />
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => applyDatePreset('today')}
-                    className="px-2.5 py-1.5 sm:py-1 text-[#5C6470] hover:text-[#1A1A1A] bg-[#F5F6F8] sm:bg-transparent hover:bg-[#F5F6F8] rounded transition-colors whitespace-nowrap"
+                    className="inline-flex items-center h-8 px-2.5 text-[#5C6470] hover:text-[#1A1A1A] bg-[#F5F6F8] sm:bg-transparent hover:bg-[#F5F6F8] rounded transition-colors whitespace-nowrap"
                   >
                     Today
                   </button>
                   <button
                     type="button"
                     onClick={() => applyDatePreset('7d')}
-                    className="px-2.5 py-1.5 sm:py-1 text-[#5C6470] hover:text-[#1A1A1A] bg-[#F5F6F8] sm:bg-transparent hover:bg-[#F5F6F8] rounded transition-colors whitespace-nowrap"
+                    className="inline-flex items-center h-8 px-2.5 text-[#5C6470] hover:text-[#1A1A1A] bg-[#F5F6F8] sm:bg-transparent hover:bg-[#F5F6F8] rounded transition-colors whitespace-nowrap"
                   >
                     Last 7 Days
                   </button>
@@ -259,7 +259,7 @@ export function SharedFilterBar({
                     <button
                       type="button"
                       onClick={() => applyDatePreset('clear')}
-                      className="px-2 py-1.5 sm:py-1 text-[#5C6470] hover:text-[#1A1A1A] rounded whitespace-nowrap"
+                      className="inline-flex items-center h-8 px-2 text-[#5C6470] hover:text-[#1A1A1A] rounded whitespace-nowrap"
                     >
                       Clear
                     </button>
@@ -274,7 +274,7 @@ export function SharedFilterBar({
               <button
                 type="button"
                 onClick={onReset}
-                className="inline-flex items-center gap-1.5 py-1.5 text-[#5C6470] hover:text-[#1A1A1A] font-medium whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-8 text-[#5C6470] hover:text-[#1A1A1A] font-medium whitespace-nowrap"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Reset ({activeFilterCount})
@@ -283,7 +283,7 @@ export function SharedFilterBar({
             <button
               type="button"
               onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 sm:py-1 border border-[#E5E7EB] rounded text-[#1A1A1A] hover:bg-[#F5F6F8] font-medium transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 h-8 px-3 border border-[#E5E7EB] rounded text-[#1A1A1A] hover:bg-[#F5F6F8] font-medium transition-colors whitespace-nowrap"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-[#16A34A]" /> : <Link2 className="w-3.5 h-3.5" />}
               {copied ? 'Link Copied' : 'Copy Shareable Link'}
