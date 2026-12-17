@@ -31,7 +31,12 @@ export function clampUnicodeStr(v: unknown, max: number): string {
   const s = String(v ?? '').trim();
   if (max <= 0 || !s) return '';
   if (s.length <= max) return s;
-  return Array.from(s).slice(0, max).join('');
+  let out = '';
+  for (const ch of s) {
+    if (out.length + ch.length > max) break;
+    out += ch;
+  }
+  return out;
 }
 
 export function buildSanitizedRunAuditEntryPayload(

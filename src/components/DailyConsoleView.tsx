@@ -8,6 +8,7 @@ import {
   Loader2,
   Play,
   Plug,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -19,6 +20,7 @@ import { useMemo, useRef, useState } from 'react';
 import {
   getStageQueueCounts,
   type LivePipelineProgress,
+  type ResumablePipelineRunInfo,
 } from '../lib/pipelineRunner.ts';
 import { apiFetchJson } from '../lib/safeJson.ts';
 import {
@@ -65,6 +67,10 @@ interface DailyConsoleViewProps {
     },
   ) => void;
   onStopRun: () => void;
+  resumableRuns?: ResumablePipelineRunInfo[];
+  resumingRunId?: string | null;
+  onResumeRun?: (run: ResumablePipelineRunInfo) => void;
+  onDismissResumableRun?: (runId: string) => void;
   onNavigate: (tab: NavTab, patch?: Partial<Omit<UrlFilterState, 'tab'>>) => void;
 }
 
@@ -80,6 +86,10 @@ export function DailyConsoleView({
   onLaunchStageRun,
   onLaunchUploadedLeadsStage2,
   onStopRun,
+  resumableRuns = [],
+  resumingRunId = null,
+  onResumeRun,
+  onDismissResumableRun,
   onNavigate,
 }: DailyConsoleViewProps) {
   const [uploadTab, setUploadTab] = useState<'file' | 'paste'>('file');
@@ -141,6 +151,13 @@ export function DailyConsoleView({
     progress?.running && selectedScope && progress.scopeId !== selectedScope.scopeId
       ? scopes.find((s) => s.scopeId === progress.scopeId) || null
       : null;
+  const scopeResumableRuns = useMemo(
+    () =>
+      (resumableRuns || []).filter(
+        (r) => selectedScope && r.scopeId === selectedScope.scopeId,
+      ),
+    [resumableRuns, selectedScope],
+  );
 
   const pct =
     activeScopeProgress && activeScopeProgress.totalCandidates > 0
@@ -273,10 +290,10 @@ export function DailyConsoleView({
             <button
               type="button"
               onClick={onStopRun}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-9 px-4 text-xs font-semibold bg-[#DC2626] text-white rounded-md hover:bg-[#B91C1C] whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-9 px-4 text-xs font-semibold bg-[#D97706] text-white rounded-md hover:bg-[#B45309] whitespace-nowrap shrink-0"
             >
               <Square className="w-3.5 h-3.5" />
-              Stop Run
+              Pause &amp; Save Point
             </button>
           ) : (
             selectedScope &&
@@ -899,6 +916,57 @@ export function DailyConsoleView({
             </div>
           )}
 
+          {!isRunning && canRun && scopeResumableRuns.length > 0 && onResumeRun && (
+            <div className="space-y-2">
+              {scopeResumableRuns.slice(0, 2).map((run) => {
+                const isThisResuming = resumingRunId === run.runId;
+                return (
+                  <div
+                    key={run.runId}
+                    className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-3.5 py-3 rounded-md border border-[#FCD34D] bg-[#FFFBEB] text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#92400E] flex items-center gap-1.5">
+                        <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                        Resume from Saved Checkpoint
+                      </div>
+                      <p className="text-[#B45309] mt-0.5">
+                        {run.phaseLabel || 'Paused'} · {run.processedCount} of{' '}
+                        {run.totalCount || '?'} processed — resumes strictly from the next
+                        remaining source, stage, or lead.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={Boolean(resumingRunId)}
+                        onClick={() => onResumeRun(run)}
+                        className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-semibold bg-[#D97706] text-white rounded-md hover:bg-[#B45309] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {isThisResuming ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        {isThisResuming ? 'Resuming...' : 'Resume from Point'}
+                      </button>
+                      {onDismissResumableRun && (
+                        <button
+                          type="button"
+                          disabled={Boolean(resumingRunId)}
+                          onClick={() => onDismissResumableRun(run.runId)}
+                          className="inline-flex items-center h-8 px-2.5 text-xs font-medium text-[#92400E] border border-[#FCD34D] bg-white rounded-md hover:bg-[#FEF3C7] disabled:opacity-50"
+                        >
+                          Dismiss
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-[#1A1A1A]">
@@ -906,7 +974,11 @@ export function DailyConsoleView({
               </h2>
               <p className="text-xs text-[#5C6470]">
                 {activeScopeProgress
-                  ? `${activeScopeProgress.processedCandidates} of ${activeScopeProgress.totalCandidates} leads processed (${pct}%)`
+                  ? `${activeScopeProgress.processedCandidates} of ${activeScopeProgress.totalCandidates} leads processed (${pct}%)${
+                      activeScopeProgress.running
+                        ? ' · Running in background on server (safe to switch tabs, navigate, or reload)'
+                        : ''
+                    }`
                   : selectedScope
                     ? `Target: ${selectedScope.name} · ${selectedSourcesCount} built-in sources · Up to ${targetBatchSize} fresh leads · ${applicableMcps.length} applicable MCP connector(s)`
                     : 'Choose a target scope above to begin.'}
@@ -917,19 +989,21 @@ export function DailyConsoleView({
                 className={`text-xs font-semibold ${
                   activeScopeProgress.running
                     ? 'text-[#5A189A]'
-                    : activeScopeProgress.phaseLabel === 'Failed'
+                    : activeScopeProgress.phaseLabel === 'Failed' || activeScopeProgress.status === 'failed'
                       ? 'text-[#DC2626]'
-                      : activeScopeProgress.phaseLabel === 'Stopped by Operator'
+                      : activeScopeProgress.status === 'aborted' ||
+                          /paused|stopped/i.test(activeScopeProgress.phaseLabel || '')
                         ? 'text-[#D97706]'
                         : 'text-[#16A34A]'
                 }`}
               >
                 {activeScopeProgress.running
-                  ? 'Working...'
-                  : activeScopeProgress.phaseLabel === 'Failed'
-                    ? 'Failed'
-                    : activeScopeProgress.phaseLabel === 'Stopped by Operator'
-                      ? 'Stopped'
+                  ? 'Working in Background...'
+                  : activeScopeProgress.phaseLabel === 'Failed' || activeScopeProgress.status === 'failed'
+                    ? 'Failed (Checkpoint Saved)'
+                    : activeScopeProgress.status === 'aborted' ||
+                        /paused|stopped/i.test(activeScopeProgress.phaseLabel || '')
+                      ? 'Paused (Checkpoint Saved)'
                       : 'Completed'}
               </span>
             )}

@@ -4,7 +4,15 @@ import {
   getStoredEnrichmentKey,
   isEnrichmentProviderEnabled,
 } from '../shared/enrichmentKeys.ts';
-import type { FallbackProvider, ModelPolicyConfig } from '../shared/types.ts';
+import type {
+  BackgroundJobProgress,
+  BackgroundJobSnapshot,
+  BackgroundJobsListResponse,
+  FallbackProvider,
+  McpConnectorRecord,
+  ModelPolicyConfig,
+} from '../shared/types.ts';
+import { getMcpConnectorToken } from './mcpSecrets.ts';
 
 export class HtmlResponseError extends Error {
   readonly status: number;
@@ -117,7 +125,7 @@ async function waitForBackendJsonReady(signal?: AbortSignal): Promise<boolean> {
 export async function apiFetchJson<T>(
   url: string,
   options: {
-    method?: 'GET' | 'POST';
+    method?: 'GET' | 'POST' | 'DELETE';
     body?: Record<string, unknown>;
     modelPolicy?: Partial<ModelPolicyConfig>;
     explicitFallbackKey?: string;
@@ -443,4 +451,141 @@ export async function apiDownloadProductDoc(): Promise<void> {
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+}
+
+export function buildMcpTokensMap(
+  mcpConnectors: McpConnectorRecord[] = [],
+): Record<string, string> {
+  const tokens: Record<string, string> = {};
+  for (const conn of mcpConnectors) {
+    if (!conn || conn.authType === 'none' || !conn.connectorId) continue;
+    const tok = getMcpConnectorToken(conn.connectorId);
+    if (tok) {
+      tokens[conn.connectorId] = tok;
+    }
+  }
+  return tokens;
+}
+
+function buildAuthHeaders(idToken: string, activePersona?: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${idToken}`,
+    ...(activePersona ? { 'x-active-persona': activePersona } : {}),
+  };
+}
+
+export async function apiStartBackgroundJob(params: {
+  idToken: string;
+  activePersona?: string;
+  payload: Record<string, unknown>;
+  modelPolicy?: Partial<ModelPolicyConfig>;
+  signal?: AbortSignal;
+}): Promise<{ ok: boolean; job: BackgroundJobProgress }> {
+  return apiFetchJson<{ ok: boolean; job: BackgroundJobProgress }>('/api/jobs/start', {
+    method: 'POST',
+    modelPolicy: params.modelPolicy,
+    signal: params.signal,
+    extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+    body: params.payload,
+  });
+}
+
+export async function apiResumeBackgroundJob(params: {
+  runId: string;
+  idToken: string;
+  activePersona?: string;
+  payload?: Record<string, unknown>;
+  modelPolicy?: Partial<ModelPolicyConfig>;
+  signal?: AbortSignal;
+}): Promise<{ ok: boolean; job: BackgroundJobProgress }> {
+  return apiFetchJson<{ ok: boolean; job: BackgroundJobProgress }>(
+    `/api/jobs/${encodeURIComponent(params.runId)}/resume`,
+    {
+      method: 'POST',
+      modelPolicy: params.modelPolicy,
+      signal: params.signal,
+      extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+      body: params.payload || {},
+    },
+  );
+}
+
+export async function apiStopBackgroundJob(params: {
+  runId: string;
+  idToken: string;
+  activePersona?: string;
+}): Promise<{ ok: boolean; job: BackgroundJobProgress | null }> {
+  return apiFetchJson<{ ok: boolean; job: BackgroundJobProgress | null }>(
+    `/api/jobs/${encodeURIComponent(params.runId)}/stop`,
+    {
+      method: 'POST',
+      maxAttempts: 2,
+      extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+      body: {},
+    },
+  );
+}
+
+export async function apiFetchBackgroundJob(params: {
+  runId: string;
+  idToken: string;
+  activePersona?: string;
+  sinceSeq?: number;
+  signal?: AbortSignal;
+}): Promise<BackgroundJobSnapshot> {
+  const sinceSeq = Math.max(0, Math.floor(Number(params.sinceSeq) || 0));
+  return apiFetchJson<BackgroundJobSnapshot>(
+    `/api/jobs/${encodeURIComponent(params.runId)}?sinceSeq=${sinceSeq}`,
+    {
+      method: 'GET',
+      maxAttempts: 3,
+      signal: params.signal,
+      extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+    },
+  );
+}
+
+export async function apiListBackgroundJobs(params: {
+  idToken: string;
+  activePersona?: string;
+  scopeId?: string;
+}): Promise<BackgroundJobsListResponse> {
+  const qs = params.scopeId ? `?scopeId=${encodeURIComponent(params.scopeId)}` : '';
+  return apiFetchJson<BackgroundJobsListResponse>(`/api/jobs${qs}`, {
+    method: 'GET',
+    maxAttempts: 2,
+    extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+  });
+}
+
+export async function apiAckBackgroundJobSync(params: {
+  runId: string;
+  idToken: string;
+  activePersona?: string;
+  syncedSeq: number;
+}): Promise<{ ok: boolean; job: BackgroundJobProgress | null }> {
+  return apiFetchJson<{ ok: boolean; job: BackgroundJobProgress | null }>(
+    `/api/jobs/${encodeURIComponent(params.runId)}/ack-sync`,
+    {
+      method: 'POST',
+      maxAttempts: 3,
+      extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+      body: { syncedSeq: Math.max(0, Math.floor(Number(params.syncedSeq) || 0)) },
+    },
+  );
+}
+
+export async function apiDismissBackgroundJob(params: {
+  runId: string;
+  idToken: string;
+  activePersona?: string;
+}): Promise<{ ok: boolean }> {
+  return apiFetchJson<{ ok: boolean }>(
+    `/api/jobs/${encodeURIComponent(params.runId)}`,
+    {
+      method: 'DELETE',
+      maxAttempts: 2,
+      extraHeaders: buildAuthHeaders(params.idToken, params.activePersona),
+    },
+  );
 }

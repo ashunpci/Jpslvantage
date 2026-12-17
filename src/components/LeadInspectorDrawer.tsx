@@ -1527,9 +1527,13 @@ export function LeadInspectorDrawer({
                           <div className="text-[#5C6470]">
                             {c.emailConfidence === 'verified'
                               ? 'Verified Email'
-                              : c.emailConfidence === 'unverified'
-                                ? 'Unverified Email'
-                                : 'Contact Channel'}
+                              : c.emailConfidence === 'accept_all'
+                                ? 'Catch-All Inbox'
+                                : c.emailConfidence === 'unverified'
+                                  ? 'Unverified Email'
+                                  : c.emailConfidence === 'no_mx'
+                                    ? 'No MX Record'
+                                    : 'No Email (Use Link/Phone)'}
                           </div>
                         </div>
                       </div>

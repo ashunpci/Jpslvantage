@@ -1268,6 +1268,16 @@ const VALID_RUN_STATUSES = new Set<PipelineRunRecord['status']>([
   'aborted',
 ]);
 
+const VALID_STAGE_MODES = new Set<string>([
+  'full_pipeline',
+  'stage_1_discover',
+  'stage_2_crawl',
+  'stage_3_audit',
+  'stage_4_enrich',
+  'from_stage_2_to_4',
+  'from_stage_3_to_4',
+]);
+
 export async function createPipelineRunRecord(params: {
   runId: string;
   ownerId: string;
@@ -1276,6 +1286,11 @@ export async function createPipelineRunRecord(params: {
   triggerMode: PipelineRunRecord['triggerMode'];
   aiMode: PipelineRunRecord['aiMode'];
   primaryModel: string;
+  stageMode?: PipelineRunRecord['stageMode'];
+  currentPhase?: string;
+  checkpointTotal?: number;
+  checkpointCompleted?: number;
+  pendingLeadIds?: string[];
 }): Promise<void> {
   const path = `pipelineRuns/${params.runId}`;
   const safeTriggerMode: PipelineRunRecord['triggerMode'] = VALID_TRIGGER_MODES.has(
@@ -1286,34 +1301,53 @@ export async function createPipelineRunRecord(params: {
   const safeAiMode: PipelineRunRecord['aiMode'] = VALID_AI_MODES.has(params.aiMode)
     ? params.aiMode
     : 'lite_hybrid';
+  const payload: Record<string, unknown> = {
+    runId: params.runId,
+    ownerId: params.ownerId,
+    scopeId: params.scopeId,
+    scopeName: clampStr(params.scopeName, 160) || 'Harvest Scope',
+    triggerMode: safeTriggerMode,
+    status: 'running',
+    aiMode: safeAiMode,
+    discoveredCount: 0,
+    dedupedCount: 0,
+    crawledCount: 0,
+    tier1Count: 0,
+    tier2Count: 0,
+    tier3Count: 0,
+    tier4Count: 0,
+    enrichedCount: 0,
+    contactsFoundCount: 0,
+    failedCount: 0,
+    primaryModel: clampStr(params.primaryModel, 120),
+    usedFallback: false,
+    fallbackCount: 0,
+    fallbackProvider: '',
+    fallbackModel: '',
+    modelNotice: 'Run initialized on system default model.',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.stageMode && VALID_STAGE_MODES.has(params.stageMode)) {
+    payload.stageMode = params.stageMode;
+  }
+  if (params.currentPhase !== undefined) {
+    payload.currentPhase = clampStr(params.currentPhase, 80);
+  }
+  if (params.checkpointTotal !== undefined) {
+    payload.checkpointTotal = Math.min(5000, safeNonNegInt(params.checkpointTotal, 0));
+  }
+  if (params.checkpointCompleted !== undefined) {
+    payload.checkpointCompleted = Math.min(5000, safeNonNegInt(params.checkpointCompleted, 0));
+  }
+  if (Array.isArray(params.pendingLeadIds)) {
+    payload.pendingLeadIds = params.pendingLeadIds
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .slice(0, 500)
+      .map((id) => clampStr(id.trim(), 128));
+  }
   try {
-    await setDoc(doc(db, 'pipelineRuns', params.runId), {
-      runId: params.runId,
-      ownerId: params.ownerId,
-      scopeId: params.scopeId,
-      scopeName: clampStr(params.scopeName, 160) || 'Harvest Scope',
-      triggerMode: safeTriggerMode,
-      status: 'running',
-      aiMode: safeAiMode,
-      discoveredCount: 0,
-      dedupedCount: 0,
-      crawledCount: 0,
-      tier1Count: 0,
-      tier2Count: 0,
-      tier3Count: 0,
-      tier4Count: 0,
-      enrichedCount: 0,
-      contactsFoundCount: 0,
-      failedCount: 0,
-      primaryModel: clampStr(params.primaryModel, 120),
-      usedFallback: false,
-      fallbackCount: 0,
-      fallbackProvider: '',
-      fallbackModel: '',
-      modelNotice: 'Run initialized on system default model.',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'pipelineRuns', params.runId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
@@ -1375,11 +1409,41 @@ export async function updatePipelineRunRecord(
   if (updates.modelNotice !== undefined) {
     clean.modelNotice = clampStr(updates.modelNotice, 500);
   }
+  if (updates.stageMode !== undefined && VALID_STAGE_MODES.has(updates.stageMode)) {
+    clean.stageMode = updates.stageMode;
+  }
+  if (updates.currentPhase !== undefined) {
+    clean.currentPhase = clampStr(updates.currentPhase, 80);
+  }
+  if (updates.checkpointTotal !== undefined) {
+    clean.checkpointTotal = Math.min(5000, safeNonNegInt(updates.checkpointTotal, 0));
+  }
+  if (updates.checkpointCompleted !== undefined) {
+    clean.checkpointCompleted = Math.min(5000, safeNonNegInt(updates.checkpointCompleted, 0));
+  }
+  if (updates.pendingLeadIds !== undefined && Array.isArray(updates.pendingLeadIds)) {
+    clean.pendingLeadIds = updates.pendingLeadIds
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .slice(0, 500)
+      .map((id) => clampStr(id.trim(), 128));
+  }
 
   try {
     await updateDoc(doc(db, 'pipelineRuns', runId), clean);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchPipelineRunRecord(
+  runId: string,
+): Promise<PipelineRunRecord | null> {
+  if (!runId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'pipelineRuns', runId));
+    return snap.exists() ? (snap.data() as PipelineRunRecord) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1564,7 +1628,9 @@ export async function persistCrawlEvidence(params: {
   pages: CrawledPageData[];
 }): Promise<void> {
   const pagesToSave = params.pages.slice(0, 12);
-  const firstSiteEmail = pagesToSave.flatMap((p) => p.emails || []).find(Boolean) || '';
+  const firstSiteEmail = params.mxValid
+    ? pagesToSave.flatMap((p) => p.emails || []).find(Boolean) || ''
+    : '';
   const firstSitePhone = pagesToSave.flatMap((p) => p.phones || []).find(Boolean) || '';
 
   try {
@@ -1602,6 +1668,7 @@ export async function persistCrawlEvidence(params: {
       updatedAt: serverTimestamp(),
     };
     if (firstSiteEmail) leadUpdate.primaryEmail = clampStr(firstSiteEmail, 200);
+    else if (!params.mxValid) leadUpdate.primaryEmail = '';
     if (firstSitePhone) leadUpdate.primaryPhone = clampStr(firstSitePhone, 60);
 
     await updateDoc(doc(db, 'leads', params.leadId), leadUpdate);
@@ -1717,11 +1784,19 @@ export async function persistEnrichmentAndContacts(params: {
   const annualTurnover = clampStr(e.annualTurnover || 'Unverified', 120);
   const turnoverSource = clampStr(e.turnoverSource || '', 160);
 
-  const contactsToSave = e.contacts.slice(0, 6);
-  const primaryEmail = clampStr(
-    contactsToSave.find((c) => c.email)?.email || companyEmails[0] || '',
-    200,
-  );
+  const confidenceOrder: Record<LeadContactRecord['emailConfidence'], number> = {
+    verified: 4,
+    accept_all: 3,
+    unverified: 2,
+    no_match: 1,
+    no_mx: 0,
+  };
+  const contactsToSave = [...e.contacts]
+    .sort((a, b) => (confidenceOrder[b.emailConfidence] || 0) - (confidenceOrder[a.emailConfidence] || 0))
+    .slice(0, 6);
+  const bestContactEmail =
+    contactsToSave.find((c) => c.email && c.emailConfidence !== 'no_mx')?.email || '';
+  const primaryEmail = clampStr(bestContactEmail || companyEmails[0] || '', 200);
   const primaryPhone = clampStr(
     contactsToSave.find((c) => c.phone)?.phone || companyPhones[0] || '',
     60,
@@ -1797,7 +1872,25 @@ export async function persistEnrichmentAndContacts(params: {
       createdAt: serverTimestamp(),
     });
 
-    // 2. Write contacts in small chunks (max 3 per batch) to stay strictly within Firestore rules read budgets for all users
+    // 2. Clean prior contacts if user has delete rights so stale/guessed contacts don't linger after re-enrichment
+    try {
+      const existingContactsSnap = await getDocs(
+        collection(db, 'leads', params.leadId, 'contacts'),
+      );
+      if (!existingContactsSnap.empty) {
+        for (let i = 0; i < existingContactsSnap.docs.length; i += 3) {
+          const delBatch = writeBatch(db);
+          for (const oldDoc of existingContactsSnap.docs.slice(i, i + 3)) {
+            delBatch.delete(oldDoc.ref);
+          }
+          await delBatch.commit();
+        }
+      }
+    } catch {
+      // Non-fatal: run-only users may not have delete permissions; append continues safely
+    }
+
+    // Write verified contacts in small chunks (max 3 per batch) to stay strictly within Firestore rules read budgets for all users
     currentPath = `leads/${params.leadId}/contacts`;
     currentOp = OperationType.CREATE;
     for (let i = 0; i < contactsToSave.length; i += 3) {

@@ -1,18 +1,15 @@
 import { ALL_BUILTIN_SOURCE_IDS } from '../shared/catalog.ts';
-import {
-  selectLeadsForCriteriaReEnrichment,
-  shouldExecuteStage4ForLead,
-} from '../shared/leadOperations.ts';
+import { selectLeadsForCriteriaReEnrichment } from '../shared/leadOperations.ts';
 import { getApplicableMcpConnectorsForScope } from '../shared/mcpApplicability.ts';
-import { selectRelevantCrossScopeSources } from '../shared/relevantSources.ts';
-import { detectScopeTargetingMode, isCrossBorderFxScope } from '../shared/scopeMode.ts';
 import type {
+  BackgroundJobProgress,
+  BackgroundJobType,
+  BackgroundSyncDelta,
   CrawledPageData,
   CrawlResultPayload,
   CustomSourceRecord,
   DailyConfigRecord,
   DiscoveredCandidate,
-  DiscoverySourceStat,
   EnrichmentBundle,
   EvaluatedGateAudit,
   GateRuleRecord,
@@ -22,6 +19,7 @@ import type {
   McpExecuteResponse,
   ModelPolicyConfig,
   PipelineStageMode,
+  RunStatus,
   RunTriggerMode,
 } from '../shared/types.ts';
 import { auth } from './firebase.ts';
@@ -29,6 +27,7 @@ import {
   applyMcpExecutionToLead,
   createPipelineRunRecord,
   fetchLeadDossier,
+  fetchPipelineRunRecord,
   logRunAuditEntry,
   persistCrawlEvidence,
   persistEnrichmentAndContacts,
@@ -39,7 +38,24 @@ import {
   upsertDiscoveredLead,
 } from './firestoreStore.ts';
 import { getMcpConnectorToken } from './mcpSecrets.ts';
-import { apiFetchJson, apiFetchRunTechLogs } from './safeJson.ts';
+import {
+  apiAckBackgroundJobSync,
+  apiFetchBackgroundJob,
+  apiFetchJson,
+  apiFetchRunTechLogs,
+  apiResumeBackgroundJob,
+  apiStartBackgroundJob,
+  apiStopBackgroundJob,
+  buildMcpTokensMap,
+} from './safeJson.ts';
+
+async function getRequiredIdToken(): Promise<string> {
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Authentication session expired. Please sign in again.');
+  }
+  return token;
+}
 
 async function runApplicableMcpConnectorsForLead(params: {
   ownerId: string;
@@ -126,7 +142,9 @@ async function runApplicableMcpConnectorsForLead(params: {
           companyName: params.lead.companyName,
           badge: `MCP: ${conn.name.slice(0, 26)}`,
           summary: result.summary || `Executed ${toolName} via ${conn.name}.`,
-          errorReason: result.ok ? '' : (result.error || result.summary || 'MCP execution failed').slice(0, 500),
+          errorReason: result.ok
+            ? ''
+            : (result.error || result.summary || 'MCP execution failed').slice(0, 500),
           metricsText: `Tool: ${toolName} · Scope match: ${match.applicability.reasons[0] || 'Applicable'}`,
           usedFallback: false,
           activeModel: `mcp:${conn.provider || conn.name}`,
@@ -163,6 +181,12 @@ export interface LivePipelineProgress {
   scopeName: string;
   stageMode: PipelineStageMode;
   running: boolean;
+  status?: RunStatus;
+  jobType?: BackgroundJobType;
+  resumable?: boolean;
+  currentPhase?: string;
+  currentDomain?: string;
+  pendingLeadIds?: string[];
   phaseLabel: string;
   totalCandidates: number;
   processedCandidates: number;
@@ -181,6 +205,30 @@ export interface LivePipelineProgress {
   fallbackCount: number;
   modelNotice: string;
   logs: LivePipelineLog[];
+}
+
+export interface BulkEnrichProgress {
+  runId?: string;
+  completed: number;
+  total: number;
+  succeeded: number;
+  failed: number;
+  currentDomain: string;
+}
+
+export interface ResumablePipelineRunInfo {
+  runId: string;
+  scopeId: string;
+  scopeName: string;
+  stageMode: PipelineStageMode;
+  triggerMode: RunTriggerMode;
+  status: RunStatus;
+  phaseLabel: string;
+  processedCount: number;
+  totalCount: number;
+  pendingLeadIds: string[];
+  hasServerCheckpoint: boolean;
+  updatedAt?: string;
 }
 
 export interface RunPipelineOptions {
@@ -204,6 +252,22 @@ export interface RunPipelineOptions {
   useApplicableMcpConnectors?: boolean;
   manualInput?: string;
   forceEnrichAll?: boolean;
+  signal: AbortSignal;
+  onProgress: (progress: LivePipelineProgress) => void;
+}
+
+export interface ResumePipelineOptions {
+  ownerId: string;
+  runId: string;
+  scope: HarvestScopeRecord;
+  allScopes?: HarvestScopeRecord[];
+  config: DailyConfigRecord;
+  activeRules: GateRuleRecord[];
+  customSources: CustomSourceRecord[];
+  mcpConnectors?: McpConnectorRecord[];
+  existingScopeLeads?: LeadMasterRecord[];
+  stageMode?: PipelineStageMode;
+  triggerMode?: RunTriggerMode;
   signal: AbortSignal;
   onProgress: (progress: LivePipelineProgress) => void;
 }
@@ -241,7 +305,7 @@ export function getStageQueueCounts(
   };
 }
 
-function getStageModeTitle(stageMode: PipelineStageMode, importOnly?: boolean): string {
+export function getStageModeTitle(stageMode: PipelineStageMode, importOnly?: boolean): string {
   if (importOnly) return 'Direct Upload — Import to Stage 2 Queue';
   switch (stageMode) {
     case 'stage_1_discover':
@@ -303,6 +367,694 @@ async function loadStoredPagesForLead(leadId: string): Promise<CrawledPageData[]
   }
 }
 
+async function preloadInitialItemsWithPages(
+  leadsList: LeadMasterRecord[],
+  needsStoredPages: boolean,
+  concurrency = 5,
+): Promise<
+  Array<{
+    candidate: DiscoveredCandidate;
+    existingLead: LeadMasterRecord;
+    storedPages?: CrawledPageData[];
+  }>
+> {
+  if (leadsList.length === 0) return [];
+  const results: Array<{
+    candidate: DiscoveredCandidate;
+    existingLead: LeadMasterRecord;
+    storedPages?: CrawledPageData[];
+  }> = new Array(leadsList.length);
+
+  if (!needsStoredPages) {
+    return leadsList.map((lead) => ({
+      candidate: candidateFromExistingLead(lead),
+      existingLead: lead,
+    }));
+  }
+
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, Math.max(1, leadsList.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < leadsList.length) {
+        const idx = cursor++;
+        const lead = leadsList[idx];
+        const pages = await loadStoredPagesForLead(lead.leadId);
+        results[idx] = {
+          candidate: candidateFromExistingLead(lead),
+          existingLead: lead,
+          storedPages: pages,
+        };
+      }
+    }),
+  );
+  return results;
+}
+
+export function jobProgressToLiveProgress(job: BackgroundJobProgress): LivePipelineProgress {
+  return {
+    runId: job.runId,
+    scopeId: job.scopeId,
+    scopeName: job.scopeName,
+    stageMode: job.stageMode,
+    running: job.running,
+    status: job.status,
+    jobType: job.jobType,
+    resumable: job.resumable,
+    currentPhase: job.currentPhase,
+    currentDomain: job.currentDomain,
+    pendingLeadIds: job.pendingLeadIds,
+    phaseLabel: job.phaseLabel,
+    totalCandidates: job.totalCandidates,
+    processedCandidates: job.processedCandidates,
+    discoveredCount: job.discoveredCount,
+    dedupedCount: job.dedupedCount,
+    crawledCount: job.crawledCount,
+    tier1Count: job.tier1Count,
+    tier2Count: job.tier2Count,
+    tier3Count: job.tier3Count,
+    tier4Count: job.tier4Count,
+    enrichedCount: job.enrichedCount,
+    contactsFoundCount: job.contactsFoundCount,
+    mcpSyncedCount: job.mcpSyncedCount,
+    failedCount: job.failedCount,
+    usedFallback: job.usedFallback,
+    fallbackCount: job.fallbackCount,
+    modelNotice: job.modelNotice,
+    logs: [...(job.logs || [])],
+  };
+}
+
+export function jobProgressToBulkEnrichProgress(job: BackgroundJobProgress): BulkEnrichProgress {
+  return {
+    runId: job.runId,
+    completed: job.processedCandidates,
+    total: job.totalCandidates,
+    succeeded: job.enrichedCount,
+    failed: job.failedCount,
+    currentDomain: job.currentDomain || job.scopeName || '',
+  };
+}
+
+const activeJobMonitors = new Map<string, Promise<BackgroundJobProgress | null>>();
+const resolvedLeadIdsByRun = new Map<string, Map<string, string>>();
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function applySingleDeltaToFirestore(params: {
+  ownerId: string;
+  runId: string;
+  scopeId: string;
+  job: BackgroundJobProgress;
+  delta: BackgroundSyncDelta;
+  resolvedIds: Map<string, string>;
+}): Promise<void> {
+  const { ownerId, runId, scopeId, job, delta, resolvedIds } = params;
+  const payload = (delta.payload || {}) as Record<string, unknown>;
+  const targetLeadId = resolvedIds.get(delta.leadId) || delta.leadId;
+
+  if (delta.type === 'upsert_candidate') {
+    const candidate = payload.candidate as DiscoveredCandidate | undefined;
+    if (!candidate) return;
+    const triggerMode = String(payload.triggerMode || job.triggerMode || '');
+    const { isNew, leadId: persistedLeadId, skippedPermission } =
+      await upsertDiscoveredLead({
+        ownerId,
+        scopeId,
+        runId,
+        candidate,
+      });
+    resolvedIds.set(candidate.leadId, persistedLeadId);
+    if (delta.leadId) {
+      resolvedIds.set(delta.leadId, persistedLeadId);
+    }
+
+    if (skippedPermission) {
+      await safeLogAudit({
+        ownerId,
+        runId,
+        scopeId,
+        sheetCategory: 'discoverySources',
+        outcome: 'SKIPPED',
+        phase: 'PHASE_1_UPSERT',
+        leadId: persistedLeadId,
+        domain: candidate.domain,
+        companyName: candidate.companyName,
+        badge: 'OTHER SCOPE',
+        summary: `Skipped ${candidate.domain} because it already belongs to another scope outside your permissions.`,
+        errorReason: '',
+        metricsText: `Source: ${candidate.sourceCategory}`,
+        usedFallback: false,
+        activeModel: 'deterministic',
+      });
+      return;
+    }
+
+    if (job.jobType !== 'enrich_pending_batch') {
+      if (triggerMode === 'uploaded_stage2') {
+        await safeLogAudit({
+          ownerId,
+          runId,
+          scopeId,
+          sheetCategory: 'discoverySources',
+          outcome: 'WORKED',
+          phase: 'UPLOAD_DIRECT_STAGE2',
+          leadId: persistedLeadId,
+          domain: candidate.domain,
+          companyName: candidate.companyName,
+          badge: isNew ? 'UPLOADED' : 'UPDATED',
+          summary: `Uploaded ${candidate.domain} directly for Stage 2 (${candidate.sourceName}).`,
+          errorReason: '',
+          metricsText: `Email: ${candidate.email || '—'} · Phone: ${candidate.phone || '—'}`,
+          usedFallback: false,
+          activeModel: 'upload-parser',
+        });
+      } else {
+        await safeLogAudit({
+          ownerId,
+          runId,
+          scopeId,
+          sheetCategory: 'discoverySources',
+          outcome: 'WORKED',
+          phase: 'PHASE_1_UPSERT',
+          leadId: persistedLeadId,
+          domain: candidate.domain,
+          companyName: candidate.companyName,
+          badge: isNew ? 'NEW RECORD' : 'DEDUPED',
+          summary: isNew
+            ? `Discovered ${candidate.domain} via ${candidate.sourceName}.`
+            : `Deduplicated ${candidate.domain}; appended provenance from ${candidate.sourceName}.`,
+          errorReason: '',
+          metricsText: `Source: ${candidate.sourceCategory}`,
+          usedFallback: false,
+          activeModel: 'deterministic',
+        });
+      }
+    }
+    return;
+  }
+
+  if (delta.type === 'crawl_result') {
+    const pages = Array.isArray(payload.pages) ? (payload.pages as CrawledPageData[]) : [];
+    const mxValid = Boolean(payload.mxValid);
+    if (targetLeadId) {
+      await persistCrawlEvidence({
+        ownerId,
+        leadId: targetLeadId,
+        mxValid,
+        pages,
+      });
+    }
+    const auditEntry = payload.auditEntry as Record<string, unknown> | undefined;
+    if (auditEntry && job.jobType !== 'enrich_pending_batch') {
+      await safeLogAudit({
+        ownerId,
+        runId,
+        scopeId,
+        ...(auditEntry as Omit<
+          Parameters<typeof logRunAuditEntry>[0],
+          'ownerId' | 'runId' | 'scopeId'
+        >),
+        leadId: targetLeadId,
+      });
+    }
+    return;
+  }
+
+  if (delta.type === 'gate_audit') {
+    const audit = payload.audit as EvaluatedGateAudit | undefined;
+    if (targetLeadId && audit) {
+      await persistGateAudit({
+        ownerId,
+        leadId: targetLeadId,
+        scopeId,
+        runId,
+        audit,
+      });
+    }
+    const auditEntry = payload.auditEntry as Record<string, unknown> | undefined;
+    if (auditEntry && job.jobType !== 'enrich_pending_batch') {
+      await safeLogAudit({
+        ownerId,
+        runId,
+        scopeId,
+        ...(auditEntry as Omit<
+          Parameters<typeof logRunAuditEntry>[0],
+          'ownerId' | 'runId' | 'scopeId'
+        >),
+        leadId: targetLeadId,
+      });
+    }
+    return;
+  }
+
+  if (delta.type === 'enrichment_result') {
+    const enrichment = payload.enrichment as EnrichmentBundle | undefined;
+    if (targetLeadId && enrichment) {
+      await persistEnrichmentAndContacts({
+        ownerId,
+        leadId: targetLeadId,
+        scopeId,
+        runId,
+        companyName: delta.companyName || enrichment.legalName || delta.domain,
+        domain: delta.domain,
+        enrichment,
+      });
+    }
+    const auditEntries = Array.isArray(payload.auditEntries)
+      ? (payload.auditEntries as Array<Record<string, unknown>>)
+      : [];
+    for (const entry of auditEntries) {
+      await safeLogAudit({
+        ownerId,
+        runId,
+        scopeId,
+        ...(entry as Omit<
+          Parameters<typeof logRunAuditEntry>[0],
+          'ownerId' | 'runId' | 'scopeId'
+        >),
+        leadId: targetLeadId,
+      });
+    }
+    return;
+  }
+
+  if (delta.type === 'mcp_execution') {
+    const connector = payload.connector as McpConnectorRecord | undefined;
+    const leadSnapshot = payload.lead as LeadMasterRecord | undefined;
+    const result = payload.result as McpExecuteResponse | undefined;
+    const stage = String(payload.stage || 'stage_4_enrich');
+    const scopeMatchReason = String(payload.scopeMatchReason || 'Applicable');
+    if (connector && leadSnapshot && result) {
+      const normalizedLead: LeadMasterRecord = {
+        ...leadSnapshot,
+        leadId: targetLeadId || leadSnapshot.leadId,
+      };
+      await applyMcpExecutionToLead({
+        ownerId,
+        lead: normalizedLead,
+        connector,
+        result,
+        applySuggestedStage: false,
+      });
+      if (job.jobType !== 'enrich_pending_batch') {
+        await safeLogAudit({
+          ownerId,
+          runId,
+          scopeId,
+          sheetCategory: stage === 'stage_2_crawl' ? 'crawlEvidence' : 'leadEnrichment',
+          outcome: result.ok ? 'WORKED' : 'FAILED',
+          phase: stage === 'stage_2_crawl' ? 'STAGE_2_MCP' : 'STAGE_4_MCP',
+          leadId: normalizedLead.leadId,
+          domain: normalizedLead.domain,
+          companyName: normalizedLead.companyName,
+          badge: `MCP: ${connector.name.slice(0, 26)}`,
+          summary: result.summary || `Executed MCP tool via ${connector.name}.`,
+          errorReason: result.ok
+            ? ''
+            : (result.error || result.summary || 'MCP execution failed').slice(0, 500),
+          metricsText: `Scope match: ${scopeMatchReason}`,
+          usedFallback: false,
+          activeModel: `mcp:${connector.provider || connector.name}`,
+        });
+      }
+    }
+    return;
+  }
+
+  if (delta.type === 'audit_entry') {
+    if (job.jobType === 'enrich_pending_batch') return;
+    await safeLogAudit({
+      ownerId,
+      runId,
+      scopeId,
+      ...(payload as Omit<
+        Parameters<typeof logRunAuditEntry>[0],
+        'ownerId' | 'runId' | 'scopeId'
+      >),
+      leadId: targetLeadId || delta.leadId || '',
+    });
+  }
+}
+
+async function applyBackgroundDeltasToFirestore(params: {
+  ownerId: string;
+  runId: string;
+  scopeId: string;
+  job: BackgroundJobProgress;
+  deltas: BackgroundSyncDelta[];
+}): Promise<number> {
+  const { ownerId, runId, scopeId, job, deltas } = params;
+  if (!deltas || deltas.length === 0) {
+    return job.lastSyncedSeq || 0;
+  }
+  let resolvedIds = resolvedLeadIdsByRun.get(runId);
+  if (!resolvedIds) {
+    resolvedIds = new Map<string, string>();
+    resolvedLeadIdsByRun.set(runId, resolvedIds);
+  }
+
+  const ordered = [...deltas].sort((a, b) => a.seq - b.seq);
+  let maxSeq = job.lastSyncedSeq || 0;
+
+  for (const delta of ordered) {
+    try {
+      await applySingleDeltaToFirestore({
+        ownerId,
+        runId,
+        scopeId,
+        job,
+        delta,
+        resolvedIds,
+      });
+    } catch {
+      // Never wedge remaining checkpoint deltas on a single write failure
+    }
+    if (delta.seq > maxSeq) {
+      maxSeq = delta.seq;
+    }
+  }
+
+  if (maxSeq > (job.lastSyncedSeq || 0)) {
+    try {
+      const idToken = await getRequiredIdToken();
+      await apiAckBackgroundJobSync({ runId, idToken, syncedSeq: maxSeq });
+    } catch {
+      // Retry ack on next poll cycle
+    }
+  }
+
+  return maxSeq;
+}
+
+async function syncPipelineRunCheckpointDoc(
+  job: BackgroundJobProgress,
+  statusOverride?: RunStatus,
+): Promise<void> {
+  if (job.jobType !== 'pipeline') return;
+  try {
+    await updatePipelineRunRecord(job.runId, {
+      status: statusOverride || job.status,
+      discoveredCount: job.discoveredCount,
+      dedupedCount: job.dedupedCount,
+      crawledCount: job.crawledCount,
+      tier1Count: job.tier1Count,
+      tier2Count: job.tier2Count,
+      tier3Count: job.tier3Count,
+      tier4Count: job.tier4Count,
+      enrichedCount: job.enrichedCount,
+      contactsFoundCount: job.contactsFoundCount,
+      failedCount: job.failedCount,
+      usedFallback: job.usedFallback,
+      fallbackCount: job.fallbackCount,
+      fallbackProvider: job.usedFallback ? job.fallbackProvider : '',
+      fallbackModel: job.usedFallback ? job.fallbackModel : '',
+      modelNotice: (job.modelNotice || '').slice(0, 480),
+      stageMode: job.stageMode,
+      currentPhase: job.currentPhase,
+      checkpointTotal: job.totalCandidates,
+      checkpointCompleted: job.processedCandidates,
+      pendingLeadIds: (job.pendingLeadIds || []).slice(0, 500),
+    });
+  } catch {
+    // Non-fatal: pipeline deltas & server checkpoints remain intact
+  }
+}
+
+async function flushRunTechLogsSafe(ownerId: string, runId: string, scopeId: string): Promise<void> {
+  try {
+    const idToken = await auth.currentUser?.getIdToken();
+    if (!idToken) return;
+    const resp = await apiFetchRunTechLogs({ runId, idToken });
+    if (resp.ok && Array.isArray(resp.logs) && resp.logs.length > 0) {
+      await savePipelineRunTechLogs({
+        ownerId,
+        runId,
+        scopeId,
+        logs: resp.logs,
+      });
+    }
+  } catch {
+    // Non-fatal: run-level log persistence failure must never break completion
+  }
+}
+
+export async function monitorAndSyncBackgroundJob(params: {
+  ownerId: string;
+  runId: string;
+  scopeId: string;
+  initialJob?: BackgroundJobProgress;
+  signal?: AbortSignal;
+  onProgress?: (progress: LivePipelineProgress) => void;
+  onBatchProgress?: (progress: BulkEnrichProgress) => void;
+  onDeltasSynced?: () => void;
+}): Promise<BackgroundJobProgress | null> {
+  const existingMonitor = activeJobMonitors.get(params.runId);
+  if (existingMonitor) {
+    return existingMonitor;
+  }
+
+  const runMonitor = (async (): Promise<BackgroundJobProgress | null> => {
+    let latestJob = params.initialJob || null;
+    let lastSyncedSeq = params.initialJob?.lastSyncedSeq || 0;
+    let stopRequested = Boolean(params.signal?.aborted);
+    let lastRunDocSyncAt = 0;
+
+    const triggerStop = () => {
+      if (stopRequested) return;
+      stopRequested = true;
+      getRequiredIdToken()
+        .then((idToken) => apiStopBackgroundJob({ runId: params.runId, idToken }))
+        .catch(() => {});
+    };
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        triggerStop();
+      } else {
+        params.signal.addEventListener('abort', triggerStop, { once: true });
+      }
+    }
+
+    if (latestJob) {
+      params.onProgress?.(jobProgressToLiveProgress(latestJob));
+      if (latestJob.jobType === 'enrich_pending_batch') {
+        params.onBatchProgress?.(jobProgressToBulkEnrichProgress(latestJob));
+      }
+    }
+
+    try {
+      let consecutiveErrors = 0;
+      // Poll until server job stops running AND all deltas are drained to Firestore
+      while (true) {
+        try {
+          const idToken = await getRequiredIdToken();
+          const snapshot = await apiFetchBackgroundJob({
+            runId: params.runId,
+            idToken,
+            sinceSeq: lastSyncedSeq,
+          });
+          consecutiveErrors = 0;
+          latestJob = snapshot.job;
+
+          if (snapshot.deltas.length > 0) {
+            const ackedSeq = await applyBackgroundDeltasToFirestore({
+              ownerId: params.ownerId,
+              runId: params.runId,
+              scopeId: params.scopeId || latestJob.scopeId,
+              job: latestJob,
+              deltas: snapshot.deltas,
+            });
+            lastSyncedSeq = Math.max(lastSyncedSeq, ackedSeq);
+            params.onDeltasSynced?.();
+          }
+
+          const now = Date.now();
+          if (
+            latestJob.jobType === 'pipeline' &&
+            (snapshot.deltas.length > 0 || now - lastRunDocSyncAt > 4500 || !latestJob.running)
+          ) {
+            lastRunDocSyncAt = now;
+            await syncPipelineRunCheckpointDoc(latestJob);
+          }
+
+          params.onProgress?.(jobProgressToLiveProgress(latestJob));
+          if (latestJob.jobType === 'enrich_pending_batch') {
+            params.onBatchProgress?.(jobProgressToBulkEnrichProgress(latestJob));
+          }
+
+          const remainingUnsynced = snapshot.deltas.some((d) => d.seq > lastSyncedSeq);
+          if (!latestJob.running && !remainingUnsynced && (latestJob.unsyncedDeltasCount || 0) === 0) {
+            break;
+          }
+        } catch (err) {
+          consecutiveErrors += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          // If job was dismissed or vanished from ephemeral disk
+          if (/404|not found/i.test(msg)) {
+            break;
+          }
+          if (consecutiveErrors >= 10) {
+            if (latestJob) {
+              latestJob = {
+                ...latestJob,
+                running: false,
+                status: 'aborted',
+                phaseLabel: 'Disconnected (Checkpoint Saved — Click Resume)',
+              };
+              await syncPipelineRunCheckpointDoc(latestJob, 'aborted');
+              params.onProgress?.(jobProgressToLiveProgress(latestJob));
+            }
+            break;
+          }
+        }
+
+        await sleepMs(stopRequested ? 450 : 1200);
+      }
+
+      if (latestJob) {
+        await syncPipelineRunCheckpointDoc(latestJob);
+        if (latestJob.jobType === 'pipeline') {
+          await flushRunTechLogsSafe(
+            params.ownerId,
+            params.runId,
+            params.scopeId || latestJob.scopeId,
+          );
+        }
+        params.onProgress?.(jobProgressToLiveProgress(latestJob));
+        if (latestJob.jobType === 'enrich_pending_batch') {
+          params.onBatchProgress?.(jobProgressToBulkEnrichProgress(latestJob));
+        }
+      }
+
+      return latestJob;
+    } finally {
+      if (params.signal) {
+        params.signal.removeEventListener('abort', triggerStop);
+      }
+      activeJobMonitors.delete(params.runId);
+    }
+  })();
+
+  activeJobMonitors.set(params.runId, runMonitor);
+  return runMonitor;
+}
+
+export async function syncFinishedBackgroundJob(params: {
+  ownerId: string;
+  job: BackgroundJobProgress;
+  onDeltasSynced?: () => void;
+}): Promise<BackgroundJobProgress | null> {
+  if (!params.job.unsyncedDeltasCount && params.job.running) return params.job;
+  return monitorAndSyncBackgroundJob({
+    ownerId: params.ownerId,
+    runId: params.job.runId,
+    scopeId: params.job.scopeId,
+    initialJob: params.job,
+    onDeltasSynced: params.onDeltasSynced,
+  });
+}
+
+export async function attachToBackgroundJob(params: {
+  ownerId: string;
+  job: BackgroundJobProgress;
+  signal: AbortSignal;
+  onProgress: (progress: LivePipelineProgress) => void;
+  onDeltasSynced?: () => void;
+}): Promise<BackgroundJobProgress | null> {
+  return monitorAndSyncBackgroundJob({
+    ownerId: params.ownerId,
+    runId: params.job.runId,
+    scopeId: params.job.scopeId,
+    initialJob: params.job,
+    signal: params.signal,
+    onProgress: params.onProgress,
+    onDeltasSynced: params.onDeltasSynced,
+  });
+}
+
+export async function attachToBatchEnrichJob(params: {
+  ownerId: string;
+  job: BackgroundJobProgress;
+  signal?: AbortSignal;
+  onProgress: (status: BulkEnrichProgress) => void;
+  onDeltasSynced?: () => void;
+}): Promise<{ succeeded: number; failed: number; aborted: boolean; runId: string }> {
+  const finalJob = await monitorAndSyncBackgroundJob({
+    ownerId: params.ownerId,
+    runId: params.job.runId,
+    scopeId: params.job.scopeId,
+    initialJob: params.job,
+    signal: params.signal,
+    onBatchProgress: params.onProgress,
+    onDeltasSynced: params.onDeltasSynced,
+  });
+  return {
+    runId: params.job.runId,
+    succeeded: finalJob?.enrichedCount ?? params.job.enrichedCount,
+    failed: finalJob?.failedCount ?? params.job.failedCount,
+    aborted: finalJob?.status === 'aborted',
+  };
+}
+
+function selectStageLeadsFromScope(params: {
+  existingScopeLeads: LeadMasterRecord[];
+  scopeId: string;
+  maxBatch: number;
+  stageMode: PipelineStageMode;
+  targetLeadIds?: string[];
+  reprocessCompleted?: boolean;
+  skipAlreadyEnriched?: boolean;
+  forceEnrichAll?: boolean;
+}): LeadMasterRecord[] {
+  const scopedLeads = params.existingScopeLeads.filter((l) => l.scopeId === params.scopeId);
+  let selectedLeads: LeadMasterRecord[] = [];
+
+  if (params.targetLeadIds && params.targetLeadIds.length > 0) {
+    selectedLeads = selectLeadsForCriteriaReEnrichment(scopedLeads, params.scopeId, {
+      mode: 'selected_ids',
+      targetLeadIds: params.targetLeadIds,
+      maxBatch: Math.max(params.maxBatch, params.targetLeadIds.length),
+    });
+  } else if (params.stageMode === 'stage_2_crawl' || params.stageMode === 'from_stage_2_to_4') {
+    selectedLeads = params.reprocessCompleted
+      ? scopedLeads
+      : scopedLeads.filter(
+          (l) => l.pipelineStatus === 'DISCOVERED' || l.pipelineStatus === 'FAILED',
+        );
+  } else if (params.stageMode === 'stage_3_audit') {
+    selectedLeads = params.reprocessCompleted
+      ? scopedLeads
+      : scopedLeads.filter((l) => l.pipelineStatus === 'CRAWLED');
+  } else if (params.stageMode === 'from_stage_3_to_4') {
+    selectedLeads = params.skipAlreadyEnriched
+      ? scopedLeads.filter((l) => l.pipelineStatus !== 'ENRICHED')
+      : scopedLeads;
+  } else if (params.stageMode === 'stage_4_enrich') {
+    selectedLeads = params.forceEnrichAll
+      ? scopedLeads
+      : params.reprocessCompleted
+        ? scopedLeads.filter(
+            (l) =>
+              l.qualificationTier === 'TIER_1_CLEAN' ||
+              l.qualificationTier === 'TIER_2_OVERCAP',
+          )
+        : scopedLeads.filter(
+            (l) =>
+              (l.qualificationTier === 'TIER_1_CLEAN' ||
+                l.qualificationTier === 'TIER_2_OVERCAP') &&
+              l.pipelineStatus !== 'ENRICHED',
+          );
+  }
+
+  if (!params.targetLeadIds || params.targetLeadIds.length === 0) {
+    selectedLeads = selectedLeads.slice(0, params.maxBatch);
+  }
+  return selectedLeads;
+}
+
 export async function runHarvestPipeline(options: RunPipelineOptions): Promise<string> {
   const runId = randomId('run');
   const stageMode: PipelineStageMode = options.stageMode || 'full_pipeline';
@@ -325,16 +1077,63 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     },
   );
 
-  const progress: LivePipelineProgress = {
+  const shouldRunStage1 =
+    (stageMode === 'full_pipeline' || stageMode === 'stage_1_discover') &&
+    (!options.uploadedCandidates || options.uploadedCandidates.length === 0);
+
+  // Build initialItems for uploaded leads OR stage-level runs on existing scope leads
+  let initialItems:
+    | Array<{
+        candidate: DiscoveredCandidate;
+        existingLead?: LeadMasterRecord;
+        storedPages?: CrawledPageData[];
+      }>
+    | undefined;
+
+  if (options.uploadedCandidates && options.uploadedCandidates.length > 0) {
+    const existingLeadMap = new Map<string, LeadMasterRecord>();
+    for (const l of options.existingScopeLeads || []) {
+      if (l.scopeId === options.scope.scopeId) existingLeadMap.set(l.leadId, l);
+    }
+    initialItems = options.uploadedCandidates.map((cand) => ({
+      candidate: cand,
+      existingLead: existingLeadMap.get(cand.leadId),
+    }));
+  } else if (!shouldRunStage1) {
+    const maxBatch = Math.min(500, Math.max(10, options.scope.maxLeadsPerRun || 100));
+    const selectedLeads = selectStageLeadsFromScope({
+      existingScopeLeads: options.existingScopeLeads || [],
+      scopeId: options.scope.scopeId,
+      maxBatch,
+      stageMode,
+      targetLeadIds: options.targetLeadIds,
+      reprocessCompleted: options.reprocessCompleted,
+      skipAlreadyEnriched: options.skipAlreadyEnriched,
+      forceEnrichAll: options.forceEnrichAll,
+    });
+
+    const needsStoredPages =
+      stageMode === 'stage_3_audit' ||
+      stageMode === 'stage_4_enrich' ||
+      stageMode === 'from_stage_3_to_4';
+    initialItems = await preloadInitialItemsWithPages(selectedLeads, needsStoredPages, 5);
+  }
+
+  const initialPendingLeadIds = (initialItems || []).map((i) => i.candidate.leadId);
+
+  const initialProgress: LivePipelineProgress = {
     runId,
     scopeId: options.scope.scopeId,
     scopeName: options.scope.name,
     stageMode,
     running: true,
+    status: 'running',
+    jobType: 'pipeline',
+    currentPhase: shouldRunStage1 ? 'STAGE_1_DISCOVER' : stageMode.toUpperCase(),
     phaseLabel: getStageModeTitle(stageMode, options.importOnly),
-    totalCandidates: 0,
+    totalCandidates: initialItems?.length || 0,
     processedCandidates: 0,
-    discoveredCount: 0,
+    discoveredCount: options.uploadedCandidates?.length || 0,
     dedupedCount: 0,
     crawledCount: 0,
     tier1Count: 0,
@@ -348,45 +1147,24 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     usedFallback: false,
     fallbackCount: 0,
     modelNotice: `System default (${modelPolicy.defaultSystemModel})`,
-    logs: [],
+    logs: [
+      {
+        id: randomId('log'),
+        timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+        phase: 'INIT',
+        status: 'info',
+        message: `Starting background ${getStageModeTitle(stageMode, options.importOnly)} for "${
+          options.scope.name
+        }"${
+          applicableMcpsForScope.length > 0
+            ? ` · ${applicableMcpsForScope.length} applicable MCP connector(s)`
+            : ''
+        }...`,
+      },
+    ],
   };
 
-  const runTraceHeaders = {
-    'x-run-id': runId,
-    'x-scope-id': options.scope.scopeId,
-  };
-
-  const flushRunTechLogs = async () => {
-    try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) return;
-      const resp = await apiFetchRunTechLogs({ runId, idToken });
-      if (resp.ok && Array.isArray(resp.logs) && resp.logs.length > 0) {
-        await savePipelineRunTechLogs({
-          ownerId: options.ownerId,
-          runId,
-          scopeId: options.scope.scopeId,
-          logs: resp.logs,
-        });
-      }
-    } catch {
-      // Non-fatal: run-level log persistence failure must never break pipeline completion
-    }
-  };
-
-  const emit = (log?: Omit<LivePipelineLog, 'id' | 'timestamp'>) => {
-    if (log) {
-      progress.logs = [
-        {
-          id: randomId('log'),
-          timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
-          ...log,
-        },
-        ...progress.logs,
-      ].slice(0, 140);
-    }
-    options.onProgress({ ...progress, logs: [...progress.logs] });
-  };
+  options.onProgress(initialProgress);
 
   await createPipelineRunRecord({
     runId,
@@ -396,6 +1174,11 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     triggerMode: options.triggerMode,
     aiMode: options.scope.aiMode,
     primaryModel: modelPolicy.defaultSystemModel,
+    stageMode,
+    currentPhase: initialProgress.currentPhase,
+    checkpointTotal: initialItems?.length || 0,
+    checkpointCompleted: 0,
+    pendingLeadIds: initialPendingLeadIds,
   });
 
   await safeLogAudit({
@@ -409,1537 +1192,216 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     domain: '',
     companyName: options.scope.name,
     badge: stageMode.toUpperCase(),
-    summary: `Started ${getStageModeTitle(stageMode, options.importOnly)} for scope "${options.scope.name}" (${options.scope.aiMode}).`,
+    summary: `Started background ${getStageModeTitle(stageMode, options.importOnly)} for scope "${
+      options.scope.name
+    }" (${options.scope.aiMode}).`,
     errorReason: '',
-    metricsText: `Trigger: ${options.triggerMode} · Applicable MCP connectors: ${applicableMcpsForScope.length} · Concurrency: ${options.scope.concurrency || 5}`,
+    metricsText: `Trigger: ${options.triggerMode} · Applicable MCP connectors: ${
+      applicableMcpsForScope.length
+    } · Concurrency: ${options.scope.concurrency || 5}`,
     usedFallback: false,
     activeModel: modelPolicy.defaultSystemModel,
   });
 
-  emit({
-    phase: 'INIT',
-    status: 'info',
-    message: `Initialized ${getStageModeTitle(stageMode, options.importOnly)} for "${options.scope.name}"${
-      applicableMcpsForScope.length > 0
-        ? ` · ${applicableMcpsForScope.length} applicable MCP connector(s) active`
-        : ''
-    }.`,
-  });
-
   try {
-    const shouldRunStage1 =
-      (stageMode === 'full_pipeline' || stageMode === 'stage_1_discover') &&
-      (!options.uploadedCandidates || options.uploadedCandidates.length === 0);
-    const shouldRunStage2 =
-      !options.importOnly &&
-      (stageMode === 'full_pipeline' ||
-        stageMode === 'stage_2_crawl' ||
-        stageMode === 'from_stage_2_to_4');
-    const shouldRunStage3 =
-      !options.importOnly &&
-      (stageMode === 'full_pipeline' ||
-        stageMode === 'stage_3_audit' ||
-        stageMode === 'from_stage_2_to_4' ||
-        stageMode === 'from_stage_3_to_4');
-    const shouldRunStage4 =
-      !options.importOnly &&
-      (stageMode === 'full_pipeline' ||
-        stageMode === 'stage_4_enrich' ||
-        stageMode === 'from_stage_2_to_4' ||
-        stageMode === 'from_stage_3_to_4');
-
-    const existingLeadMap = new Map<string, LeadMasterRecord>();
-    for (const l of options.existingScopeLeads || []) {
-      if (l.scopeId === options.scope.scopeId) {
-        existingLeadMap.set(l.leadId, l);
-      }
-    }
-
-    let workItems: Array<{ candidate: DiscoveredCandidate; existingLead?: LeadMasterRecord }> = [];
-
-    // --- CASE A: Direct Uploaded Leads (Skip Stage 1 Discovery -> Start at Stage 2) ---
-    if (options.uploadedCandidates && options.uploadedCandidates.length > 0) {
-      const uploaded = options.uploadedCandidates;
-      progress.phaseLabel = options.importOnly
-        ? 'Importing Uploaded Leads into Stage 2 Queue'
-        : 'Ingesting Uploaded Leads for Direct Stage 2';
-      progress.totalCandidates = uploaded.length;
-      progress.discoveredCount = uploaded.length;
-      emit({
-        phase: 'UPLOAD',
-        status: 'info',
-        message: `Skipped Stage 1 Discovery · Upserting ${uploaded.length} uploaded lead(s) directly into "${options.scope.name}"...`,
-      });
-
-      const UPSERT_CHUNK = 10;
-      for (let i = 0; i < uploaded.length; i += UPSERT_CHUNK) {
-        if (options.signal.aborted) break;
-        const chunk = uploaded.slice(i, i + UPSERT_CHUNK);
-        await Promise.all(
-          chunk.map(async (cand) => {
-            try {
-              const { isNew, leadId: persistedLeadId, skippedPermission } =
-                await upsertDiscoveredLead({
-                  ownerId: options.ownerId,
-                  scopeId: options.scope.scopeId,
-                  runId,
-                  candidate: cand,
-                });
-              if (skippedPermission) {
-                progress.dedupedCount += 1;
-                return;
-              }
-              if (!isNew) progress.dedupedCount += 1;
-              workItems.push({
-                candidate: { ...cand, leadId: persistedLeadId },
-                existingLead: existingLeadMap.get(persistedLeadId),
-              });
-              await safeLogAudit({
-                ownerId: options.ownerId,
-                runId,
-                scopeId: options.scope.scopeId,
-                sheetCategory: 'discoverySources',
-                outcome: 'WORKED',
-                phase: 'UPLOAD_DIRECT_STAGE2',
-                leadId: persistedLeadId,
-                domain: cand.domain,
-                companyName: cand.companyName,
-                badge: isNew ? 'UPLOADED' : 'UPDATED',
-                summary: `Uploaded ${cand.domain} directly for Stage 2 (${cand.sourceName}).`,
-                errorReason: '',
-                metricsText: `Email: ${cand.email || '—'} · Phone: ${cand.phone || '—'}`,
-                usedFallback: false,
-                activeModel: 'upload-parser',
-              });
-            } catch (upsertErr) {
-              progress.failedCount += 1;
-              const msg = upsertErr instanceof Error ? upsertErr.message : String(upsertErr);
-              emit({
-                phase: 'UPLOAD',
-                status: 'failed',
-                domain: cand.domain,
-                message: `Could not import ${cand.domain}: ${msg}`,
-              });
-            }
-          }),
-        );
-      }
-
-      emit({
-        phase: 'UPLOAD',
-        status: 'worked',
-        message: `Imported ${workItems.length} uploaded lead(s) directly (${progress.dedupedCount} already in scope, updated).${
-          options.importOnly ? ' Ready in Stage 2 queue.' : ' Starting Stage 2 immediately...'
-        }`,
-      });
-
-      if (options.importOnly) {
-        progress.processedCandidates = workItems.length;
-      }
-    } else if (shouldRunStage1) {
-      // --- CASE B: STAGE 1 — Discovery & Deduplication ---
-      progress.phaseLabel = 'Stage 1 — Discovery & Deduplication';
-      const isManualOrReenrich =
-        options.triggerMode === 'manual_domains' || options.triggerMode === 'single_reenrich';
-      const isDailyBatch =
-        options.triggerMode === 'daily_batch' || options.triggerMode === 'stage_run';
-
-      const ownCustomSources = isManualOrReenrich
-        ? []
-        : options.customSources.filter(
-            (cs) =>
-              cs.scopeId === options.scope.scopeId &&
-              cs.enabled &&
-              (!options.overrideSourceIds || options.overrideSourceIds.includes(cs.sourceId)),
-          );
-
-      const relevantCrossScope =
-        isManualOrReenrich || options.overrideSourceIds
-          ? { sources: [], matches: [] }
-          : selectRelevantCrossScopeSources({
-              targetScope: options.scope,
-              allScopes: options.allScopes || [options.scope],
-              allCustomSources: options.customSources,
-              maxExtraSources: 5,
-            });
-
-      const scopedCustomSources = [...ownCustomSources, ...relevantCrossScope.sources];
-
-      const configuredBuiltinIds = (options.scope.enabledSources || []).filter((id) =>
-        ALL_BUILTIN_SOURCE_IDS.includes(id),
-      );
-
-      const isDefaultJpsl =
-        options.scope.scopeId === 'scope_jpsl_crossborder' ||
-        options.scope.templateKey === 'jpsl_crossborder';
-
-      const sourceIds = isManualOrReenrich
-        ? []
-        : isDailyBatch
-          ? configuredBuiltinIds.length > 0 || scopedCustomSources.length > 0 || !isDefaultJpsl
-            ? configuredBuiltinIds
-            : [...ALL_BUILTIN_SOURCE_IDS]
-          : options.overrideSourceIds ?? configuredBuiltinIds;
-
-      const targetTotalLeads = isDailyBatch
-        ? Math.min(500, Math.max(10, options.scope.maxLeadsPerRun || 100))
-        : Math.min(500, Math.max(1, options.scope.maxLeadsPerRun || 25));
-
-      const excludeDomains = isManualOrReenrich ? [] : options.existingDomains || [];
-
-      const scopeContext = {
-        scopeId: options.scope.scopeId,
-        scopeName: options.scope.name,
-        description: options.scope.description,
-        targetDomain: options.scope.targetDomain,
-        entityLabel: options.scope.entityLabel,
-        templateKey: options.scope.templateKey,
-        evaluatorPromptContext: options.scope.evaluatorPromptContext,
-        enableSearchGrounding: options.scope.enableSearchGrounding ?? true,
-        dailyEmailTarget: options.scope.dailyEmailTarget || 50,
-        targetAudiences: options.scope.targetAudiences || [],
-        icpSummaries: options.activeRules
-          .filter((r) => r.category === 'ICP' && r.enabled && !r.isDeleted)
-          .map((r) => `${r.code}: ${r.name} — ${r.description}`),
-        exclusionSummaries: options.activeRules
-          .filter((r) => r.category === 'EXCLUSION' && r.enabled && !r.isDeleted)
-          .map((r) => `${r.code}: ${r.name} — ${r.description}`),
-      };
-
-      const targetingMode = detectScopeTargetingMode(options.scope);
-      const entityModeLabel = targetingMode.isPersonOnly ? 'named people only' : 'operating companies only';
-      const autoMatchedCount = relevantCrossScope.sources.length;
-      emit({
-        phase: 'STAGE 1',
-        status: 'info',
-        message: isManualOrReenrich
-          ? 'Parsing manual domain batch...'
-          : `Fetching all ${ownCustomSources.length} mandatory scope source URL${ownCustomSources.length === 1 ? '' : 's'}${
-              autoMatchedCount > 0
-                ? ` + ${autoMatchedCount} relevant saved source${autoMatchedCount === 1 ? '' : 's'}`
-                : ''
-            }${
-              sourceIds.length > 0 ? ` + ${sourceIds.length} built-in source${sourceIds.length === 1 ? '' : 's'}` : ''
-            } (harvesting ${entityModeLabel}, target: ${targetTotalLeads} net-new leads, skipping ${excludeDomains.length} already in this scope)...`,
-      });
-
-      type DiscoverApiResponse = {
-        candidates: DiscoveredCandidate[];
-        errors: string[];
-        sourceStats: DiscoverySourceStat[];
-        excludedSkippedCount?: number;
-        mandatorySourcesCount?: number;
-      };
-
-      const runSeedBase = Date.now();
-      const runningExcludeSet = new Set<string>(
-        excludeDomains.map((d) => String(d || '').trim().toLowerCase()).filter(Boolean),
-      );
-      const seenLeadKeys = new Set<string>();
-      const mandatoryBuckets = new Map<string, DiscoveredCandidate[]>();
-      const mandatoryOrder = scopedCustomSources.map((c) => c.sourceId);
-      const secondaryCandidates: DiscoveredCandidate[] = [];
-      const allSourceStats: DiscoverySourceStat[] = [];
-      let totalExcludedSkipped = 0;
-
-      const dedupeKeyForCandidate = (cand: DiscoveredCandidate) =>
-        targetingMode.isPersonOnly
-          ? `${(cand.companyName || '').trim().toLowerCase()}|${(cand.domain || '').trim().toLowerCase()}`
-          : (cand.domain || cand.leadId || '').trim().toLowerCase();
-
-      const absorbCandidates = (list: DiscoveredCandidate[], bucketId?: string) => {
-        let added = 0;
-        for (const cand of list || []) {
-          const key = dedupeKeyForCandidate(cand);
-          if (!key || seenLeadKeys.has(key)) continue;
-          seenLeadKeys.add(key);
-          if (!targetingMode.isPersonOnly && cand.domain) {
-            runningExcludeSet.add(cand.domain.trim().toLowerCase());
-          }
-          if (bucketId) {
-            const arr = mandatoryBuckets.get(bucketId) || [];
-            arr.push(cand);
-            mandatoryBuckets.set(bucketId, arr);
-          } else {
-            secondaryCandidates.push(cand);
-          }
-          added += 1;
-        }
-        return added;
-      };
-
-      const recordSourceStats = async (stats: DiscoverySourceStat[]) => {
-        for (const stat of stats || []) {
-          allSourceStats.push(stat);
-          if (stat.modelMeta?.usedFallback) {
-            progress.usedFallback = true;
-            progress.fallbackCount += 1;
-            progress.modelNotice = stat.modelMeta.transparencySummary;
-          }
-          await safeLogAudit({
-            ownerId: options.ownerId,
-            runId,
-            scopeId: options.scope.scopeId,
-            sheetCategory: 'discoverySources',
-            outcome: stat.outcome,
-            phase: 'PHASE_1_DISCOVERY',
-            leadId: '',
-            domain: '',
-            companyName: stat.sourceName,
-            badge: stat.outcome === 'WORKED' ? 'SOURCE OK' : 'SOURCE FAILED',
-            summary:
-              stat.outcome === 'WORKED'
-                ? `${stat.sourceName} returned ${stat.discoveredCount} net-new candidate ${
-                    targetingMode.isPersonOnly ? 'people' : 'companies'
-                  }.`
-                : `${stat.sourceName} failed during discovery.`,
-            errorReason: stat.errorReason || '',
-            metricsText: `Pattern: ${stat.accessPattern} · Count: ${stat.discoveredCount}`,
-            usedFallback: Boolean(stat.modelMeta?.usedFallback),
-            activeModel: stat.modelMeta?.activeModel || stat.accessPattern,
-          });
-
-          emit({
-            phase: 'STAGE 1',
-            status: stat.outcome === 'WORKED' ? 'worked' : 'failed',
-            message: `${stat.sourceName}: ${stat.discoveredCount} net-new candidates${
-              stat.errorReason ? ` (${stat.errorReason})` : ''
-            }`,
-          });
-        }
-      };
-
-      const invokeDiscoverChunk = async (chunkBody: Record<string, unknown>, timeoutMs = 52_000) =>
-        apiFetchJson<DiscoverApiResponse>('/api/pipeline/discover', {
-          method: 'POST',
-          modelPolicy,
-          signal: options.signal,
-          extraHeaders: runTraceHeaders,
-          maxAttempts: 2,
-          timeoutMs,
-          body: {
-            runSeed: runSeedBase,
-            enforceAllBuiltinSources: false,
-            scopeContext,
-            aiMode: options.scope.aiMode,
-            modelPolicy,
-            ...chunkBody,
-          },
-        });
-
-      const currentCollectedCount = () => {
-        let count = secondaryCandidates.length;
-        for (const arr of mandatoryBuckets.values()) count += arr.length;
-        return count;
-      };
-
-      if (isManualOrReenrich) {
-        const manualResp = await invokeDiscoverChunk(
-          {
-            sourceIds: [],
-            customSources: [],
-            manualInput: options.manualInput || '',
-            limitPerSource: targetTotalLeads,
-            targetTotalLeads,
-            excludeDomains: [],
-            skipGapFill: true,
-          },
-          30_000,
-        );
-        totalExcludedSkipped += manualResp.excludedSkippedCount || 0;
-        absorbCandidates(manualResp.candidates || []);
-        await recordSourceStats(manualResp.sourceStats || []);
-      } else {
-        // 1a. Fetch EVERY mandatory scope custom source URL in fast chunks of 2 (concurrent on server)
-        //     so no single HTTP call ever exceeds proxy timeouts and one failing source never kills the run.
-        const CUSTOM_CHUNK_SIZE = 2;
-        const perCustomQuota =
-          scopedCustomSources.length > 0
-            ? Math.min(45, Math.max(12, Math.ceil((targetTotalLeads * 1.25) / scopedCustomSources.length)))
-            : 25;
-
-        for (let i = 0; i < scopedCustomSources.length; i += CUSTOM_CHUNK_SIZE) {
-          if (options.signal.aborted) break;
-          const chunk = scopedCustomSources.slice(i, i + CUSTOM_CHUNK_SIZE);
-          const chunkTarget = Math.max(perCustomQuota * chunk.length, 24);
-          try {
-            const chunkResp = await invokeDiscoverChunk(
-              {
-                sourceIds: [],
-                customSources: chunk,
-                manualInput: '',
-                limitPerSource: perCustomQuota,
-                targetTotalLeads: chunkTarget,
-                excludeDomains: Array.from(runningExcludeSet),
-                runSeed: runSeedBase + i,
-                skipGapFill: true,
-                deadlineMs: 36_000,
-              },
-              52_000,
-            );
-            totalExcludedSkipped += chunkResp.excludedSkippedCount || 0;
-            for (const cand of chunkResp.candidates || []) {
-              absorbCandidates([cand], cand.sourceId || chunk[0]?.sourceId);
-            }
-            await recordSourceStats(chunkResp.sourceStats || []);
-          } catch (chunkErr) {
-            if (options.signal.aborted) break;
-            // Fallback: isolate each source in the failed chunk individually so a single slow URL never blocks siblings
-            for (let sIdx = 0; sIdx < chunk.length; sIdx++) {
-              if (options.signal.aborted) break;
-              const singleSrc = chunk[sIdx];
-              try {
-                const singleResp = await invokeDiscoverChunk(
-                  {
-                    sourceIds: [],
-                    customSources: [singleSrc],
-                    manualInput: '',
-                    limitPerSource: perCustomQuota,
-                    targetTotalLeads: perCustomQuota,
-                    excludeDomains: Array.from(runningExcludeSet),
-                    runSeed: runSeedBase + i + sIdx + 17,
-                    skipGapFill: true,
-                    deadlineMs: 28_000,
-                  },
-                  42_000,
-                );
-                totalExcludedSkipped += singleResp.excludedSkippedCount || 0;
-                for (const cand of singleResp.candidates || []) {
-                  absorbCandidates([cand], cand.sourceId || singleSrc.sourceId);
-                }
-                await recordSourceStats(singleResp.sourceStats || []);
-              } catch (singleErr) {
-                if (options.signal.aborted) break;
-                const reason =
-                  singleErr instanceof Error
-                    ? singleErr.message
-                    : chunkErr instanceof Error
-                      ? chunkErr.message
-                      : String(singleErr);
-                await recordSourceStats([
-                  {
-                    sourceId: singleSrc.sourceId,
-                    sourceName: singleSrc.name,
-                    accessPattern: singleSrc.accessPattern,
-                    outcome: 'FAILED',
-                    discoveredCount: 0,
-                    errorReason: reason.slice(0, 500),
-                  },
-                ]);
-              }
-            }
-          }
-          progress.discoveredCount = Math.min(targetTotalLeads, currentCollectedCount());
-          emit();
-        }
-
-        // 1a-comp. Mandatory Competitor Clientele Internet Scraping when scope lists competitors
-        const configuredCompetitors = (options.scope.competitors || []).filter(
-          (c) => typeof c === 'string' && c.trim().length > 0,
-        );
-        if (configuredCompetitors.length > 0 && !options.signal.aborted) {
-          emit({
-            phase: 'STAGE 1',
-            status: 'info',
-            message: `Scanning internet clienteles of ${configuredCompetitors.length} listed competitor(s) for matching leads...`,
-          });
-          try {
-            const compResp = await apiFetchJson<{
-              candidates: DiscoveredCandidate[];
-              sourceStats: DiscoverySourceStat[];
-            }>('/api/pipeline/discover-competitors', {
-              method: 'POST',
-              modelPolicy,
-              signal: options.signal,
-              extraHeaders: runTraceHeaders,
-              maxAttempts: 2,
-              timeoutMs: 48_000,
-              body: {
-                competitors: configuredCompetitors,
-                scopeContext,
-                maxPerCompetitor: Math.min(
-                  18,
-                  Math.max(6, Math.ceil(targetTotalLeads / Math.max(1, configuredCompetitors.length))),
-                ),
-                excludeDomains: Array.from(runningExcludeSet),
-                aiMode: options.scope.aiMode,
-                modelPolicy,
-              },
-            });
-            if (!mandatoryOrder.includes('competitor_clientele')) {
-              mandatoryOrder.push('competitor_clientele');
-            }
-            absorbCandidates(compResp.candidates || [], 'competitor_clientele');
-            await recordSourceStats(compResp.sourceStats || []);
-          } catch (compErr) {
-            if (!options.signal.aborted) {
-              emit({
-                phase: 'STAGE 1',
-                status: 'skipped',
-                message: `Competitor clientele scan skipped (${
-                  compErr instanceof Error ? compErr.message : String(compErr)
-                }).`,
-              });
-            }
-          }
-          progress.discoveredCount = Math.min(targetTotalLeads, currentCollectedCount());
-          emit();
-        }
-
-        // 1b. Built-in sources (when configured and still needed)
-        const needMoreForBuiltins =
-          !options.signal.aborted &&
-          sourceIds.length > 0 &&
-          (scopedCustomSources.length === 0 || currentCollectedCount() < targetTotalLeads);
-
-        if (needMoreForBuiltins) {
-          const remainingForBuiltins = Math.max(10, targetTotalLeads - currentCollectedCount());
-          try {
-            const builtinResp = await invokeDiscoverChunk(
-              {
-                sourceIds,
-                customSources: [],
-                manualInput: '',
-                limitPerSource: remainingForBuiltins,
-                targetTotalLeads: remainingForBuiltins,
-                excludeDomains: Array.from(runningExcludeSet),
-                runSeed: runSeedBase + 101,
-                skipGapFill: false,
-                deadlineMs: 40_000,
-              },
-              54_000,
-            );
-            totalExcludedSkipped += builtinResp.excludedSkippedCount || 0;
-            absorbCandidates(builtinResp.candidates || []);
-            await recordSourceStats(builtinResp.sourceStats || []);
-          } catch (builtinErr) {
-            if (!options.signal.aborted) {
-              const reason = builtinErr instanceof Error ? builtinErr.message : String(builtinErr);
-              await recordSourceStats([
-                {
-                  sourceId: 'builtin_sources_batch',
-                  sourceName: `Built-In Directory Sources (${sourceIds.length})`,
-                  accessPattern: 'BROWSER_SPA_GROUNDED',
-                  outcome: 'FAILED',
-                  discoveredCount: 0,
-                  errorReason: reason.slice(0, 500),
-                },
-              ]);
-            }
-          }
-          progress.discoveredCount = Math.min(targetTotalLeads, currentCollectedCount());
-          emit();
-        }
-
-        // 1c. Gap-fill grounded audience discovery when mandatory custom sources yielded fewer than targetTotalLeads
-        const shouldRunGapFill =
-          !options.signal.aborted &&
-          sourceIds.length === 0 &&
-          currentCollectedCount() < targetTotalLeads &&
-          (scopedCustomSources.length === 0 || (options.scope.enableSearchGrounding ?? true));
-
-        if (shouldRunGapFill) {
-          const remainingNeeded = Math.max(10, targetTotalLeads - currentCollectedCount());
-          try {
-            const gapResp = await invokeDiscoverChunk(
-              {
-                sourceIds: [],
-                customSources: [],
-                manualInput: '',
-                limitPerSource: remainingNeeded,
-                targetTotalLeads: remainingNeeded,
-                excludeDomains: Array.from(runningExcludeSet),
-                runSeed: runSeedBase + 202,
-                skipGapFill: false,
-                deadlineMs: 36_000,
-              },
-              50_000,
-            );
-            totalExcludedSkipped += gapResp.excludedSkippedCount || 0;
-            absorbCandidates(gapResp.candidates || []);
-            await recordSourceStats(gapResp.sourceStats || []);
-          } catch (gapErr) {
-            if (!options.signal.aborted) {
-              const reason = gapErr instanceof Error ? gapErr.message : String(gapErr);
-              emit({
-                phase: 'STAGE 1',
-                status: 'skipped',
-                message: `Audience gap-fill skipped (${reason.slice(0, 180)}). Continuing with ${currentCollectedCount()} harvested candidate(s).`,
-              });
-            }
-          }
-        }
-      }
-
-      // Fair round-robin selection across all mandatory scope sources first, then secondary candidates
-      const candidates: DiscoveredCandidate[] = [];
-      if (isManualOrReenrich) {
-        candidates.push(...secondaryCandidates);
-      } else {
-        const cursors = new Map<string, number>();
-        for (const sid of mandatoryOrder) cursors.set(sid, 0);
-        let progressed = true;
-        while (candidates.length < targetTotalLeads && progressed) {
-          progressed = false;
-          for (const sid of mandatoryOrder) {
-            if (candidates.length >= targetTotalLeads) break;
-            const bucket = mandatoryBuckets.get(sid) || [];
-            const idx = cursors.get(sid) || 0;
-            if (idx < bucket.length) {
-              candidates.push(bucket[idx]);
-              cursors.set(sid, idx + 1);
-              progressed = true;
-            }
-          }
-        }
-        for (const cand of secondaryCandidates) {
-          if (candidates.length >= targetTotalLeads) break;
-          candidates.push(cand);
-        }
-      }
-
-      progress.totalCandidates = candidates.length;
-      progress.discoveredCount = candidates.length;
-      const skippedPrev = totalExcludedSkipped;
-      emit({
-        phase: 'STAGE 1',
-        status: 'info',
-        message: `Stage 1 complete: ${candidates.length} net-new candidates queued across ${allSourceStats.length} sources${
-          skippedPrev > 0 ? ` (${skippedPrev} previously harvested domains skipped)` : ''
-        }.`,
-      });
-
-      const UPSERT_CHUNK = 10;
-      for (let i = 0; i < candidates.length; i += UPSERT_CHUNK) {
-        if (options.signal.aborted) break;
-        const chunk = candidates.slice(i, i + UPSERT_CHUNK);
-        await Promise.all(
-          chunk.map(async (cand) => {
-            try {
-              const { isNew, leadId: persistedLeadId, skippedPermission } =
-                await upsertDiscoveredLead({
-                  ownerId: options.ownerId,
-                  scopeId: options.scope.scopeId,
-                  runId,
-                  candidate: cand,
-                });
-              if (skippedPermission) {
-                progress.dedupedCount += 1;
-                await safeLogAudit({
-                  ownerId: options.ownerId,
-                  runId,
-                  scopeId: options.scope.scopeId,
-                  sheetCategory: 'discoverySources',
-                  outcome: 'SKIPPED',
-                  phase: 'PHASE_1_UPSERT',
-                  leadId: persistedLeadId,
-                  domain: cand.domain,
-                  companyName: cand.companyName,
-                  badge: 'OTHER SCOPE',
-                  summary: `Skipped ${cand.domain} because it already belongs to another scope outside your permissions.`,
-                  errorReason: '',
-                  metricsText: `Source: ${cand.sourceCategory}`,
-                  usedFallback: false,
-                  activeModel: 'deterministic',
-                });
-                return;
-              }
-              if (!isNew) progress.dedupedCount += 1;
-              workItems.push({
-                candidate: { ...cand, leadId: persistedLeadId },
-                existingLead: existingLeadMap.get(persistedLeadId),
-              });
-              await safeLogAudit({
-                ownerId: options.ownerId,
-                runId,
-                scopeId: options.scope.scopeId,
-                sheetCategory: 'discoverySources',
-                outcome: 'WORKED',
-                phase: 'PHASE_1_UPSERT',
-                leadId: persistedLeadId,
-                domain: cand.domain,
-                companyName: cand.companyName,
-                badge: isNew ? 'NEW RECORD' : 'DEDUPED',
-                summary: isNew
-                  ? `Discovered ${cand.domain} via ${cand.sourceName}.`
-                  : `Deduplicated ${cand.domain}; appended provenance from ${cand.sourceName}.`,
-                errorReason: '',
-                metricsText: `Source: ${cand.sourceCategory}`,
-                usedFallback: false,
-                activeModel: 'deterministic',
-              });
-            } catch (upsertErr) {
-              const msg = upsertErr instanceof Error ? upsertErr.message : String(upsertErr);
-              await safeLogAudit({
-                ownerId: options.ownerId,
-                runId,
-                scopeId: options.scope.scopeId,
-                sheetCategory: 'discoverySources',
-                outcome: 'FAILED',
-                phase: 'PHASE_1_UPSERT',
-                leadId: cand.leadId,
-                domain: cand.domain,
-                companyName: cand.companyName,
-                badge: 'UPSERT SKIPPED',
-                summary: `Could not persist discovered candidate ${cand.domain}.`,
-                errorReason: msg.slice(0, 500),
-                metricsText: '',
-                usedFallback: false,
-                activeModel: 'deterministic',
-              });
-            }
-          }),
-        );
-      }
-
-      if (stageMode === 'stage_1_discover') {
-        progress.processedCandidates = workItems.length;
-        emit({
-          phase: 'STAGE 1',
-          status: 'worked',
-          message: `Stage 1 finished: ${workItems.length} lead(s) saved as DISCOVERED and ready for Stage 2 Crawl.`,
-        });
-      }
-    } else {
-      // --- CASE C: Stage-Level Execution on Existing Scope Leads (Stage 2, Stage 3, Stage 4, 2->4, or 3->4) ---
-      const scopedLeads = (options.existingScopeLeads || []).filter(
-        (l) => l.scopeId === options.scope.scopeId,
-      );
-      const maxBatch = Math.min(500, Math.max(10, options.scope.maxLeadsPerRun || 100));
-      let selectedLeads: LeadMasterRecord[] = [];
-
-      if (options.targetLeadIds && options.targetLeadIds.length > 0) {
-        selectedLeads = selectLeadsForCriteriaReEnrichment(scopedLeads, options.scope.scopeId, {
-          mode: 'selected_ids',
-          targetLeadIds: options.targetLeadIds,
-          maxBatch: Math.max(maxBatch, options.targetLeadIds.length),
-        });
-      } else if (stageMode === 'stage_2_crawl' || stageMode === 'from_stage_2_to_4') {
-        selectedLeads = options.reprocessCompleted
-          ? scopedLeads
-          : scopedLeads.filter(
-              (l) => l.pipelineStatus === 'DISCOVERED' || l.pipelineStatus === 'FAILED',
-            );
-      } else if (stageMode === 'stage_3_audit') {
-        selectedLeads = options.reprocessCompleted
-          ? scopedLeads
-          : scopedLeads.filter((l) => l.pipelineStatus === 'CRAWLED');
-      } else if (stageMode === 'from_stage_3_to_4') {
-        // Re-evaluate leads under the latest gates/criteria and run additional enrichment on qualifying leads
-        selectedLeads = options.skipAlreadyEnriched
-          ? scopedLeads.filter((l) => l.pipelineStatus !== 'ENRICHED')
-          : scopedLeads;
-      } else if (stageMode === 'stage_4_enrich') {
-        selectedLeads = options.forceEnrichAll
-          ? scopedLeads
-          : options.reprocessCompleted
-            ? scopedLeads.filter(
-                (l) =>
-                  l.qualificationTier === 'TIER_1_CLEAN' ||
-                  l.qualificationTier === 'TIER_2_OVERCAP',
-              )
-            : scopedLeads.filter(
-                (l) =>
-                  (l.qualificationTier === 'TIER_1_CLEAN' ||
-                    l.qualificationTier === 'TIER_2_OVERCAP') &&
-                  l.pipelineStatus !== 'ENRICHED',
-              );
-      }
-
-      if (!options.targetLeadIds || options.targetLeadIds.length === 0) {
-        selectedLeads = selectedLeads.slice(0, maxBatch);
-      }
-      workItems = selectedLeads.map((lead) => ({
-        candidate: candidateFromExistingLead(lead),
-        existingLead: lead,
-      }));
-      progress.totalCandidates = workItems.length;
-      emit({
-        phase: 'QUEUE',
-        status: workItems.length > 0 ? 'info' : 'skipped',
-        message:
-          workItems.length > 0
-            ? `Queued ${workItems.length} existing lead(s) in "${options.scope.name}" for ${getStageModeTitle(stageMode)}.`
-            : `No leads currently queued for ${getStageModeTitle(stageMode)}. Enable "Re-run already processed leads" or upload/discover leads first.`,
-      });
-    }
-
-    // --- STAGES 2–4: Concurrent Worker Pool ---
-    if ((shouldRunStage2 || shouldRunStage3 || shouldRunStage4) && workItems.length > 0) {
-      progress.phaseLabel = getStageModeTitle(stageMode);
-      emit();
-
-      const queue = [...workItems];
-      const workerCount = Math.min(
-        Math.max(1, options.scope.concurrency || 5),
-        5,
-        Math.max(1, queue.length),
-      );
-
-      const processItem = async (item: {
-        candidate: DiscoveredCandidate;
-        existingLead?: LeadMasterRecord;
-      }) => {
-        if (options.signal.aborted) return;
-        const cand = item.candidate;
-        const existingLead = item.existingLead;
-
-        try {
-          let crawlPages: CrawledPageData[] = [];
-          let mxValid = Boolean(existingLead?.mxValid);
-
-          // --- STAGE 2: Forensic Crawl + Applicable Web-Research MCPs ---
-          if (shouldRunStage2) {
-            emit({
-              phase: 'STAGE 2',
-              status: 'info',
-              domain: cand.domain,
-              message: `Crawling 7 subpath groups + DNS MX for ${cand.domain}...`,
-            });
-
-            const crawl = await apiFetchJson<CrawlResultPayload>('/api/pipeline/crawl', {
-              method: 'POST',
-              modelPolicy,
-              signal: options.signal,
-              extraHeaders: runTraceHeaders,
-              body: { domain: cand.domain, modelPolicy },
-            });
-
-            if (crawl.modelMeta?.usedFallback) {
-              progress.usedFallback = true;
-              progress.fallbackCount += 1;
-              progress.modelNotice = crawl.modelMeta.transparencySummary;
-            }
-
-            crawlPages = crawl.pages || [];
-            mxValid = Boolean(crawl.mxValid);
-
-            await persistCrawlEvidence({
-              ownerId: options.ownerId,
-              leadId: cand.leadId,
-              mxValid,
-              pages: crawlPages,
-            });
-            progress.crawledCount += 1;
-
-            const allCurrencies = Array.from(new Set(crawlPages.flatMap((p) => p.currencies || [])));
-            const allEmails = Array.from(new Set(crawlPages.flatMap((p) => p.emails || [])));
-
-            await safeLogAudit({
-              ownerId: options.ownerId,
-              runId,
-              scopeId: options.scope.scopeId,
-              sheetCategory: 'crawlEvidence',
-              outcome: crawlPages.length > 0 ? 'WORKED' : 'FAILED',
-              phase: 'PHASE_2_CRAWL',
-              leadId: cand.leadId,
-              domain: cand.domain,
-              companyName: cand.companyName,
-              badge: crawlPages.length > 0 ? `${crawlPages.length} PAGES` : 'UNREACHABLE',
-              summary:
-                crawlPages.length > 0
-                  ? `Fetched ${crawlPages.map((p) => p.subpath).join(', ')}${crawl.supplementUsed ? ' (grounded supplement)' : ''}.`
-                  : `No web pages reachable for ${cand.domain}.`,
-              errorReason: crawlPages.length > 0 ? '' : 'All 7 subpath probes returned empty or non-200.',
-              metricsText: `MX: ${mxValid ? 'VALID' : 'NONE'} · Currencies: ${allCurrencies.join(', ') || 'None'} · Emails: ${allEmails.length}`,
-              usedFallback: Boolean(crawl.modelMeta?.usedFallback),
-              activeModel: crawl.modelMeta?.activeModel || 'forensic-crawler',
-            });
-
-            emit({
-              phase: 'STAGE 2',
-              status: crawlPages.length > 0 ? 'worked' : 'skipped',
-              domain: cand.domain,
-              message: `Crawled ${cand.domain}: ${crawlPages.length} page(s), MX ${mxValid ? 'valid' : 'missing'}, ${allEmails.length} email(s).`,
-            });
-
-            // Run any Stage-2 applicable MCP connectors (e.g., Firecrawl, Exa, Tavily, Apify)
-            if (options.mcpConnectors && options.mcpConnectors.length > 0 && !options.signal.aborted) {
-              const stage2Lead: LeadMasterRecord = {
-                ...(existingLead || {
-                  leadId: cand.leadId,
-                  ownerId: options.ownerId,
-                  scopeId: options.scope.scopeId,
-                  lastRunId: runId,
-                  domain: cand.domain,
-                  companyName: cand.companyName,
-                  city: cand.city || '',
-                  country: cand.country || 'India',
-                  pipelineStatus: 'CRAWLED',
-                  qualificationTier: 'PENDING',
-                  icpSegment: '',
-                  isExcluded: false,
-                  isQualified: false,
-                  triggeredExclusions: [],
-                  matchedSignalsCount: 0,
-                  discoverySourceCount: 1,
-                  crawlPagesCount: crawlPages.length,
-                  contactsCount: 0,
-                  mxValid,
-                  estimatedTicketUsd: 0,
-                  estimatedHeadcount: 0,
-                  annualSavingsUsd: 0,
-                  annualSavingsInr: 0,
-                  purposeCode: '',
-                  legalName: '',
-                  cin: '',
-                  primaryEmail: cand.email || allEmails[0] || '',
-                  primaryPhone: cand.phone || '',
-                  summary: '',
-                  lifecycleStage: 'ENRICHING',
-                  usedFallback: false,
-                  activeProvider: '',
-                  activeModel: '',
-                  modelNotice: '',
-                }),
-                pipelineStatus: 'CRAWLED',
-                crawlPagesCount: crawlPages.length,
-                mxValid,
-              };
-              const stage2Mcp = await runApplicableMcpConnectorsForLead({
-                ownerId: options.ownerId,
-                runId,
-                lead: stage2Lead,
-                scope: options.scope,
-                stage: 'stage_2_crawl',
-                mcpConnectors: options.mcpConnectors,
-                runAllApplicable: useAllApplicableMcps,
-                signal: options.signal,
-              });
-              if (stage2Mcp.succeeded > 0) {
-                progress.mcpSyncedCount += stage2Mcp.succeeded;
-                emit({
-                  phase: 'STAGE 2',
-                  status: 'worked',
-                  domain: cand.domain,
-                  message: `Stage 2 MCP (${stage2Mcp.connectorNames.join(', ')}) enriched ${cand.domain}.`,
-                });
-              }
-            }
-          }
-
-          if (options.signal.aborted) return;
-
-          // --- STAGE 3: Two-Layer Gate & Exclusion Audit ---
-          let auditResult: EvaluatedGateAudit | null = null;
-          if (shouldRunStage3) {
-            if (!shouldRunStage2) {
-              crawlPages = await loadStoredPagesForLead(cand.leadId);
-              if (crawlPages.length === 0) {
-                // Auto-crawl fallback if lead had no crawl evidence yet
-                try {
-                  const crawl = await apiFetchJson<CrawlResultPayload>('/api/pipeline/crawl', {
-                    method: 'POST',
-                    modelPolicy,
-                    signal: options.signal,
-                    extraHeaders: runTraceHeaders,
-                    body: { domain: cand.domain, modelPolicy },
-                  });
-                  crawlPages = crawl.pages || [];
-                  mxValid = Boolean(crawl.mxValid);
-                  if (crawlPages.length > 0) {
-                    await persistCrawlEvidence({
-                      ownerId: options.ownerId,
-                      leadId: cand.leadId,
-                      mxValid,
-                      pages: crawlPages,
-                    });
-                    progress.crawledCount += 1;
-                  }
-                } catch {
-                  // Continue gate audit even if crawl fails
-                }
-              }
-            }
-
-            emit({
-              phase: 'STAGE 3',
-              status: 'info',
-              domain: cand.domain,
-              message: `Evaluating active rules & gates for ${cand.domain}...`,
-            });
-
-            const audit = await apiFetchJson<EvaluatedGateAudit>('/api/pipeline/evaluate', {
-              method: 'POST',
-              modelPolicy,
-              signal: options.signal,
-              extraHeaders: runTraceHeaders,
-              body: {
-                domain: cand.domain,
-                companyName: cand.companyName,
-                pages: crawlPages,
-                aiMode: options.scope.aiMode,
-                activeRules: options.activeRules,
-                scopeId: options.scope.scopeId,
-                templateKey: options.scope.templateKey,
-                scopeName: options.scope.name,
-                scopeDescription: options.scope.description,
-                targetDomain: options.scope.targetDomain,
-                entityLabel: options.scope.entityLabel,
-                targetAudiences: options.scope.targetAudiences || [],
-                evaluatorPromptContext: options.scope.evaluatorPromptContext,
-                competitors: options.scope.competitors || [],
-                existingCompetitorTags: cand.competitorTags || existingLead?.competitorTags,
-                existingCompetitorEvidence:
-                  cand.competitorEvidence || existingLead?.competitorEvidence,
-                modelPolicy,
-              },
-            });
-
-            auditResult = audit;
-
-            if (audit.modelMeta.usedFallback) {
-              progress.usedFallback = true;
-              progress.fallbackCount += 1;
-              progress.modelNotice = audit.modelMeta.transparencySummary;
-            }
-
-            await persistGateAudit({
-              ownerId: options.ownerId,
-              leadId: cand.leadId,
-              scopeId: options.scope.scopeId,
-              runId,
-              audit,
-            });
-
-            if (audit.qualificationTier === 'TIER_1_CLEAN') progress.tier1Count += 1;
-            else if (audit.qualificationTier === 'TIER_2_OVERCAP') progress.tier2Count += 1;
-            else if (audit.qualificationTier === 'TIER_3_REVIEW') progress.tier3Count += 1;
-            else progress.tier4Count += 1;
-
-            const gateFlags = [
-              audit.g1Pass ? 'G1' : '!G1',
-              audit.g2Pass ? 'G2' : '!G2',
-              audit.g3Pass ? 'G3' : '!G3',
-              audit.g4Pass ? 'G4' : '!G4',
-              audit.g5Pass ? 'G5' : '!G5',
-              audit.g6Pass ? 'G6' : '!G6',
-              audit.g7Pass ? 'G7' : '!G7',
-            ].join(' ');
-
-            await safeLogAudit({
-              ownerId: options.ownerId,
-              runId,
-              scopeId: options.scope.scopeId,
-              sheetCategory: 'gateAudit',
-              outcome: audit.isQualified
-                ? 'WORKED'
-                : audit.qualificationTier === 'TIER_3_REVIEW'
-                  ? 'SKIPPED'
-                  : 'FAILED',
-              phase: 'PHASE_3_AUDIT',
-              leadId: cand.leadId,
-              domain: cand.domain,
-              companyName: cand.companyName,
-              badge: audit.qualificationTier,
-              summary: audit.rationale,
-              errorReason: audit.triggeredExclusions.length
-                ? `Triggered exclusions: ${audit.triggeredExclusions.join(', ')}`
-                : '',
-              metricsText: `${gateFlags} · Signals: ${audit.matchedSignals.length} · ICP: ${audit.icpSegment}`,
-              usedFallback: audit.modelMeta.usedFallback,
-              activeModel: audit.modelMeta.activeModel,
-            });
-
-            emit({
-              phase: 'STAGE 3',
-              status: audit.isQualified ? 'worked' : 'skipped',
-              domain: cand.domain,
-              message: `${cand.domain} -> ${audit.qualificationTier} (${audit.icpSegment}, ${audit.matchedSignals.length} signals)`,
-            });
-          }
-
-          if (options.signal.aborted) return;
-
-          // --- STAGE 4: Enrichment, Contacts & All Applicable MCP Connectors ---
-          if (shouldRunStage4) {
-            const effectiveTier =
-              auditResult?.qualificationTier || existingLead?.qualificationTier || 'PENDING';
-            const shouldEnrich = shouldExecuteStage4ForLead({
-              stageMode,
-              effectiveTier,
-              existingPipelineStatus: existingLead?.pipelineStatus,
-              autoEnrichTier1And2: options.scope.autoEnrichTier1And2,
-              forceEnrichAll: options.forceEnrichAll,
-              skipAlreadyEnriched: options.skipAlreadyEnriched,
-            });
-
-            if (shouldEnrich) {
-              if (!shouldRunStage2 && !shouldRunStage3) {
-                crawlPages = await loadStoredPagesForLead(cand.leadId);
-                if (crawlPages.length === 0) {
-                  try {
-                    const crawl = await apiFetchJson<CrawlResultPayload>('/api/pipeline/crawl', {
-                      method: 'POST',
-                      modelPolicy,
-                      signal: options.signal,
-                      extraHeaders: runTraceHeaders,
-                      body: { domain: cand.domain, modelPolicy },
-                    });
-                    crawlPages = crawl.pages || [];
-                    mxValid = Boolean(crawl.mxValid);
-                    if (crawlPages.length > 0) {
-                      await persistCrawlEvidence({
-                        ownerId: options.ownerId,
-                        leadId: cand.leadId,
-                        mxValid,
-                        pages: crawlPages,
-                      });
-                    }
-                  } catch {
-                    // Proceed to public forum enrichment even if website is unreachable
-                  }
-                }
-              }
-
-              emit({
-                phase: 'STAGE 4',
-                status: 'info',
-                domain: cand.domain,
-                message: `Scraping public registries/forums & enriching ${cand.domain}...`,
-              });
-
-              const effectiveIcp = auditResult?.icpSegment || existingLead?.icpSegment || 'ICP-01';
-              const effectiveTicket =
-                auditResult?.estimatedTicketUsd ?? existingLead?.estimatedTicketUsd ?? 0;
-              const effectiveHeadcount =
-                auditResult?.estimatedHeadcount ?? existingLead?.estimatedHeadcount ?? 15;
-
-              let enrichment: EnrichmentBundle | null = null;
-              let enrichErrorMsg = '';
-              for (let enrichTry = 0; enrichTry < 2; enrichTry++) {
-                try {
-                  enrichment = await apiFetchJson<EnrichmentBundle>('/api/pipeline/enrich', {
-                    method: 'POST',
-                    modelPolicy,
-                    signal: options.signal,
-                    extraHeaders: runTraceHeaders,
-                    body: {
-                      domain: cand.domain,
-                      companyName: cand.companyName,
-                      location: cand.city || '',
-                      qualificationTier: effectiveTier,
-                      isQualified: true,
-                      icpSegment: effectiveIcp,
-                      estimatedTicketUsd: effectiveTicket,
-                      estimatedHeadcount: effectiveHeadcount,
-                      mxValid,
-                      pages: crawlPages,
-                      aiMode: options.scope.aiMode,
-                      enableSearchGrounding: options.scope.enableSearchGrounding,
-                      activeRules: options.activeRules,
-                      scopeId: options.scope.scopeId,
-                      templateKey: options.scope.templateKey,
-                      scopeName: options.scope.name,
-                      scopeDescription: options.scope.description,
-                      targetDomain: options.scope.targetDomain,
-                      entityLabel: options.scope.entityLabel,
-                      targetAudiences: options.scope.targetAudiences || [],
-                      defaultPurposeCode: options.scope.defaultPurposeCode,
-                      modelPolicy,
-                    },
-                  });
-                  break;
-                } catch (enrichErr) {
-                  if (options.signal.aborted) return;
-                  enrichErrorMsg =
-                    enrichErr instanceof Error ? enrichErr.message : String(enrichErr);
-                  if (enrichTry === 0) {
-                    await new Promise((r) => setTimeout(r, 1200));
-                  }
-                }
-              }
-
-              if (enrichment) {
-                if (enrichment.modelMeta.usedFallback) {
-                  progress.usedFallback = true;
-                  progress.fallbackCount += 1;
-                  progress.modelNotice = enrichment.modelMeta.transparencySummary;
-                }
-
-                await persistEnrichmentAndContacts({
-                  ownerId: options.ownerId,
-                  leadId: cand.leadId,
-                  scopeId: options.scope.scopeId,
-                  runId,
-                  companyName: cand.companyName,
-                  domain: cand.domain,
-                  enrichment,
-                });
-
-                progress.enrichedCount += 1;
-                progress.contactsFoundCount += enrichment.contacts.length;
-
-                const isFxScope = isCrossBorderFxScope(options.scope);
-                await safeLogAudit({
-                  ownerId: options.ownerId,
-                  runId,
-                  scopeId: options.scope.scopeId,
-                  sheetCategory: 'leadEnrichment',
-                  outcome: 'WORKED',
-                  phase: 'PHASE_4_ENRICH',
-                  leadId: cand.leadId,
-                  domain: cand.domain,
-                  companyName: cand.companyName,
-                  badge: enrichment.purposeCode || 'ENRICHED',
-                  summary: isFxScope
-                    ? `${enrichment.legalName || cand.companyName}${enrichment.cin ? ` (${enrichment.cin})` : ''} · Turnover: ${enrichment.annualTurnover || 'Unverified'} · Savings $${enrichment.annualSavingsUsd.toLocaleString()}/yr`
-                    : `${enrichment.legalName || cand.companyName} · ${enrichment.contacts.length} contact(s) · ${enrichment.companyEmails.length} email(s)`,
-                  errorReason: '',
-                  metricsText: `Emails: ${enrichment.companyEmails.length} · Phones: ${enrichment.companyPhones.length} · Sources: ${enrichment.forumSources.length}`,
-                  usedFallback: enrichment.modelMeta.usedFallback,
-                  activeModel: enrichment.modelMeta.activeModel,
-                });
-
-                await safeLogAudit({
-                  ownerId: options.ownerId,
-                  runId,
-                  scopeId: options.scope.scopeId,
-                  sheetCategory: 'leadContacts',
-                  outcome: enrichment.contacts.length > 0 ? 'WORKED' : 'SKIPPED',
-                  phase: 'PHASE_4_CONTACTS',
-                  leadId: cand.leadId,
-                  domain: cand.domain,
-                  companyName: cand.companyName,
-                  badge:
-                    enrichment.contacts.length > 0
-                      ? `${enrichment.contacts.length} CONTACTS`
-                      : '0 CONTACTS',
-                  summary:
-                    enrichment.contacts.length > 0
-                      ? enrichment.contacts
-                          .map(
-                            (c) =>
-                              `${c.fullName} (${c.normalizedRole}${c.phone ? `, ${c.phone}` : ''}, ${c.emailConfidence})`,
-                          )
-                          .join('; ')
-                      : 'No contacts passed target role filter.',
-                  errorReason: '',
-                  metricsText: `MX Valid: ${mxValid ? 'Yes' : 'No'} · Phones: ${enrichment.companyPhones.length}`,
-                  usedFallback: enrichment.modelMeta.usedFallback,
-                  activeModel: enrichment.modelMeta.activeModel,
-                });
-
-                await safeLogAudit({
-                  ownerId: options.ownerId,
-                  runId,
-                  scopeId: options.scope.scopeId,
-                  sheetCategory: 'leadMaster',
-                  outcome: 'WORKED',
-                  phase: 'COMPLETED',
-                  leadId: cand.leadId,
-                  domain: cand.domain,
-                  companyName: cand.companyName,
-                  badge: 'ENRICHED',
-                  summary: isFxScope
-                    ? `${effectiveTier} · ${enrichment.contacts.length} contacts · Turnover ${enrichment.annualTurnover || 'Unverified'} · $${enrichment.annualSavingsUsd.toLocaleString()}/yr`
-                    : `${effectiveTier} · ${enrichment.contacts.length} contacts · ${effectiveIcp}`,
-                  errorReason: '',
-                  metricsText: isFxScope
-                    ? `ICP: ${effectiveIcp} · Purpose: ${enrichment.purposeCode}`
-                    : `Category: ${effectiveIcp}`,
-                  usedFallback:
-                    enrichment.modelMeta.usedFallback || Boolean(auditResult?.modelMeta.usedFallback),
-                  activeModel: enrichment.modelMeta.activeModel,
-                });
-
-                emit({
-                  phase: 'STAGE 4',
-                  status: 'worked',
-                  domain: cand.domain,
-                  message: `Enriched ${cand.domain}: ${enrichment.contacts.length} contacts, ${enrichment.companyPhones.length} phone(s), turnover ${enrichment.annualTurnover || 'Unverified'}.`,
-                });
-
-                // Run ALL applicable MCP connectors for this scope at Stage 4
-                if (options.mcpConnectors && options.mcpConnectors.length > 0 && !options.signal.aborted) {
-                  const syntheticLead: LeadMasterRecord = {
-                    leadId: cand.leadId,
-                    ownerId: options.ownerId,
-                    scopeId: options.scope.scopeId,
-                    lastRunId: runId,
-                    domain: cand.domain,
-                    companyName: cand.companyName,
-                    city: cand.city || '',
-                    country: cand.country || 'India',
-                    pipelineStatus: 'ENRICHED',
-                    qualificationTier: effectiveTier,
-                    icpSegment: effectiveIcp,
-                    isExcluded: false,
-                    isQualified: true,
-                    triggeredExclusions: auditResult?.triggeredExclusions || [],
-                    matchedSignalsCount:
-                      auditResult?.matchedSignals.length ?? existingLead?.matchedSignalsCount ?? 0,
-                    discoverySourceCount: existingLead?.discoverySourceCount || 1,
-                    crawlPagesCount: crawlPages.length,
-                    contactsCount: enrichment.contacts.length,
-                    mxValid,
-                    estimatedTicketUsd: effectiveTicket,
-                    estimatedHeadcount: effectiveHeadcount,
-                    annualSavingsUsd: enrichment.annualSavingsUsd,
-                    annualSavingsInr: enrichment.annualSavingsInr,
-                    purposeCode: enrichment.purposeCode,
-                    legalName: enrichment.legalName,
-                    cin: enrichment.cin,
-                    primaryEmail:
-                      enrichment.contacts[0]?.email ||
-                      enrichment.companyEmails[0] ||
-                      cand.email ||
-                      '',
-                    primaryPhone:
-                      enrichment.contacts[0]?.phone ||
-                      enrichment.companyPhones[0] ||
-                      cand.phone ||
-                      '',
-                    summary: enrichment.pitchSummary,
-                    lifecycleStage: existingLead?.lifecycleStage || 'QUALIFIED',
-                    usedFallback: enrichment.modelMeta.usedFallback,
-                    activeProvider: enrichment.modelMeta.activeProvider,
-                    activeModel: enrichment.modelMeta.activeModel,
-                    modelNotice: enrichment.modelMeta.transparencySummary,
-                  };
-                  const mcpOutcome = await runApplicableMcpConnectorsForLead({
-                    ownerId: options.ownerId,
-                    runId,
-                    lead: syntheticLead,
-                    scope: options.scope,
-                    stage: 'stage_4_enrich',
-                    mcpConnectors: options.mcpConnectors,
-                    runAllApplicable: useAllApplicableMcps,
-                    signal: options.signal,
-                  });
-                  if (mcpOutcome.succeeded > 0) {
-                    progress.mcpSyncedCount += mcpOutcome.succeeded;
-                    emit({
-                      phase: 'STAGE 4',
-                      status: 'worked',
-                      domain: cand.domain,
-                      message: `Synced ${cand.domain} across ${mcpOutcome.succeeded} applicable MCP connector(s): ${mcpOutcome.connectorNames.join(', ')}.`,
-                    });
-                  }
-                }
-              } else {
-                await safeLogAudit({
-                  ownerId: options.ownerId,
-                  runId,
-                  scopeId: options.scope.scopeId,
-                  sheetCategory: 'leadEnrichment',
-                  outcome: 'FAILED',
-                  phase: 'PHASE_4_ENRICH_PENDING',
-                  leadId: cand.leadId,
-                  domain: cand.domain,
-                  companyName: cand.companyName,
-                  badge: 'ENRICH PENDING',
-                  summary: `Enrichment deferred for ${cand.domain}; retry via Stage 4 or "Enrich Now".`,
-                  errorReason: enrichErrorMsg.slice(0, 800),
-                  metricsText: `Audit preserved: ${effectiveTier}`,
-                  usedFallback: false,
-                  activeModel: modelPolicy.defaultSystemModel,
-                });
-                emit({
-                  phase: 'STAGE 4',
-                  status: 'skipped',
-                  domain: cand.domain,
-                  message: `${cand.domain} audit saved (enrichment pending — run Stage 4 or click Enrich Now).`,
-                });
-              }
-            } else if (auditResult) {
-              const skippedBecauseAlreadyEnriched =
-                stageMode === 'from_stage_3_to_4' &&
-                Boolean(options.skipAlreadyEnriched) &&
-                existingLead?.pipelineStatus === 'ENRICHED' &&
-                (auditResult.qualificationTier === 'TIER_1_CLEAN' ||
-                  auditResult.qualificationTier === 'TIER_2_OVERCAP');
-              await safeLogAudit({
-                ownerId: options.ownerId,
-                runId,
-                scopeId: options.scope.scopeId,
-                sheetCategory: 'leadEnrichment',
-                outcome: 'SKIPPED',
-                phase: 'PHASE_4_ENRICH',
-                leadId: cand.leadId,
-                domain: cand.domain,
-                companyName: cand.companyName,
-                badge: skippedBecauseAlreadyEnriched ? 'ALREADY ENRICHED' : 'SKIPPED',
-                summary: skippedBecauseAlreadyEnriched
-                  ? `Re-audit passed (${auditResult.qualificationTier}); skipped re-enrichment because lead is already enriched.`
-                  : `Enrichment skipped (${auditResult.qualificationTier} does not meet auto-enrich Tier 1/2 policy).`,
-                errorReason: '',
-                metricsText: `Auto-Enrich: ${options.scope.autoEnrichTier1And2 ? 'Tier 1 & 2' : 'Off'}`,
-                usedFallback: false,
-                activeModel: 'policy',
-              });
-
-              await safeLogAudit({
-                ownerId: options.ownerId,
-                runId,
-                scopeId: options.scope.scopeId,
-                sheetCategory: 'leadMaster',
-                outcome: auditResult.qualificationTier === 'TIER_3_REVIEW' ? 'SKIPPED' : 'FAILED',
-                phase: 'COMPLETED',
-                leadId: cand.leadId,
-                domain: cand.domain,
-                companyName: cand.companyName,
-                badge: auditResult.qualificationTier,
-                summary: auditResult.rationale,
-                errorReason: auditResult.triggeredExclusions.join(', '),
-                metricsText: `ICP: ${auditResult.icpSegment}`,
-                usedFallback: auditResult.modelMeta.usedFallback,
-                activeModel: auditResult.modelMeta.activeModel,
-              });
-            }
-          }
-        } catch (err) {
-          if (options.signal.aborted) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          progress.failedCount += 1;
-          await safeLogAudit({
-            ownerId: options.ownerId,
-            runId,
-            scopeId: options.scope.scopeId,
-            sheetCategory: 'leadMaster',
-            outcome: 'FAILED',
-            phase: 'PIPELINE_ERROR',
-            leadId: cand.leadId,
-            domain: cand.domain,
-            companyName: cand.companyName,
-            badge: 'ERROR',
-            summary: `Pipeline stage failed for ${cand.domain}.`,
-            errorReason: msg.slice(0, 900),
-            metricsText: '',
-            usedFallback: false,
-            activeModel: modelPolicy.defaultSystemModel,
-          });
-          emit({
-            phase: 'ERROR',
-            status: 'failed',
-            domain: cand.domain,
-            message: `${cand.domain} failed: ${msg}`,
-          });
-        } finally {
-          progress.processedCandidates += 1;
-          emit();
-        }
-      };
-
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (queue.length > 0 && !options.signal.aborted) {
-            const next = queue.shift();
-            if (next) await processItem(next);
-          }
-        }),
-      );
-    }
-
-    const finalStatus = options.signal.aborted ? 'aborted' : 'completed';
-    const finalModelNotice = progress.usedFallback
-      ? `Fallback triggered ${progress.fallbackCount}x (${modelPolicy.fallbackProvider}:${modelPolicy.fallbackModel})`
-      : `${getStageModeTitle(stageMode, options.importOnly)} · ${modelPolicy.defaultSystemModel}`;
-
-    await safeLogAudit({
+    const idToken = await getRequiredIdToken();
+    const startResp = await apiStartBackgroundJob({
+      idToken,
+      modelPolicy,
+      signal: options.signal,
+      payload: {
+        runId,
+        jobType: 'pipeline',
+        scope: options.scope,
+        allScopes: options.allScopes || [options.scope],
+        activeRules: options.activeRules,
+        customSources: options.customSources,
+        mcpConnectors: options.mcpConnectors || [],
+        modelPolicy,
+        triggerMode: options.triggerMode,
+        stageMode,
+        overrideSourceIds: options.overrideSourceIds,
+        existingDomains: options.existingDomains || [],
+        initialItems,
+        importOnly: Boolean(options.importOnly),
+        reprocessCompleted: Boolean(options.reprocessCompleted),
+        skipAlreadyEnriched: Boolean(options.skipAlreadyEnriched),
+        forceEnrichAll: Boolean(options.forceEnrichAll),
+        useApplicableMcpConnectors: useAllApplicableMcps,
+        manualInput: options.manualInput || '',
+        mcpAuthTokens: buildMcpTokensMap(options.mcpConnectors || []),
+      },
+    });
+
+    await monitorAndSyncBackgroundJob({
       ownerId: options.ownerId,
       runId,
       scopeId: options.scope.scopeId,
-      sheetCategory: 'runOverview',
-      outcome: finalStatus === 'completed' ? 'WORKED' : 'SKIPPED',
-      phase: 'COMPLETE',
-      leadId: '',
-      domain: '',
-      companyName: options.scope.name,
-      badge: finalStatus.toUpperCase(),
-      summary: `${getStageModeTitle(stageMode, options.importOnly)} ${finalStatus}: ${progress.discoveredCount} discovered/uploaded, ${progress.crawledCount} crawled, ${progress.tier1Count + progress.tier2Count} qualified, ${progress.enrichedCount} enriched, ${progress.contactsFoundCount} contacts, ${progress.mcpSyncedCount} MCP sync(s).`,
-      errorReason: progress.failedCount > 0 ? `${progress.failedCount} record(s) failed.` : '',
-      metricsText: finalModelNotice,
-      usedFallback: progress.usedFallback,
-      activeModel: progress.usedFallback
-        ? modelPolicy.fallbackModel
-        : modelPolicy.defaultSystemModel,
-    });
-
-    try {
-      await updatePipelineRunRecord(runId, {
-        status: finalStatus,
-        discoveredCount: progress.discoveredCount,
-        dedupedCount: progress.dedupedCount,
-        crawledCount: progress.crawledCount,
-        tier1Count: progress.tier1Count,
-        tier2Count: progress.tier2Count,
-        tier3Count: progress.tier3Count,
-        tier4Count: progress.tier4Count,
-        enrichedCount: progress.enrichedCount,
-        contactsFoundCount: progress.contactsFoundCount,
-        failedCount: progress.failedCount,
-        usedFallback: progress.usedFallback,
-        fallbackCount: progress.fallbackCount,
-        fallbackProvider: progress.usedFallback ? modelPolicy.fallbackProvider : '',
-        fallbackModel: progress.usedFallback ? modelPolicy.fallbackModel : '',
-        modelNotice: finalModelNotice.slice(0, 480),
-      });
-    } catch {
-      // Non-fatal: leads & audit trail are already persisted; do not mark a completed run as FATAL
-    }
-
-    progress.running = false;
-    progress.phaseLabel =
-      finalStatus === 'completed'
-        ? `${getStageModeTitle(stageMode, options.importOnly)} — Completed`
-        : 'Stopped by Operator';
-    progress.modelNotice = finalModelNotice;
-    await flushRunTechLogs();
-    emit({
-      phase: 'DONE',
-      status: finalStatus === 'completed' ? 'worked' : 'skipped',
-      message: `${getStageModeTitle(stageMode, options.importOnly)} ${finalStatus}.`,
+      initialJob: startResp.job,
+      signal: options.signal,
+      onProgress: options.onProgress,
     });
 
     return runId;
-  } catch (fatalErr) {
-    const msg = fatalErr instanceof Error ? fatalErr.message : String(fatalErr);
-    await safeLogAudit({
-      ownerId: options.ownerId,
-      runId,
-      scopeId: options.scope.scopeId,
-      sheetCategory: 'runOverview',
-      outcome: 'FAILED',
-      phase: 'FATAL',
-      leadId: '',
-      domain: '',
-      companyName: options.scope.name,
-      badge: 'RUN FAILED',
-      summary: 'Pipeline run terminated with an error.',
-      errorReason: msg.slice(0, 900),
-      metricsText: '',
-      usedFallback: progress.usedFallback,
-      activeModel: modelPolicy.defaultSystemModel,
-    });
-    try {
-      await updatePipelineRunRecord(runId, {
-        status: options.signal.aborted ? 'aborted' : 'failed',
-        discoveredCount: progress.discoveredCount,
-        dedupedCount: progress.dedupedCount,
-        crawledCount: progress.crawledCount,
-        tier1Count: progress.tier1Count,
-        tier2Count: progress.tier2Count,
-        tier3Count: progress.tier3Count,
-        tier4Count: progress.tier4Count,
-        enrichedCount: progress.enrichedCount,
-        contactsFoundCount: progress.contactsFoundCount,
-        failedCount: progress.failedCount + 1,
-        modelNotice: msg.slice(0, 480),
-      });
-    } catch {
-      // Never allow cleanup persistence failure to leave the UI stuck in running state
-    }
-    await flushRunTechLogs();
-    progress.running = false;
-    progress.phaseLabel = options.signal.aborted ? 'Stopped by Operator' : 'Failed';
-    emit({
-      phase: options.signal.aborted ? 'STOPPED' : 'FATAL',
-      status: options.signal.aborted ? 'skipped' : 'failed',
-      message: options.signal.aborted ? 'Run stopped by operator.' : msg,
+  } catch (err) {
+    const aborted =
+      Boolean(options.signal.aborted) ||
+      (err instanceof DOMException && err.name === 'AbortError');
+    const msg = aborted
+      ? 'Stopped before starting background job.'
+      : err instanceof Error
+        ? err.message
+        : String(err);
+
+    await updatePipelineRunRecord(runId, {
+      status: aborted ? 'aborted' : 'failed',
+      failedCount: aborted ? 0 : 1,
+      modelNotice: msg.slice(0, 480),
+      pendingLeadIds: initialPendingLeadIds,
+    }).catch(() => {});
+
+    options.onProgress({
+      ...initialProgress,
+      running: false,
+      status: aborted ? 'aborted' : 'failed',
+      phaseLabel: aborted ? 'Stopped by Operator' : 'Failed',
+      failedCount: aborted ? 0 : 1,
+      modelNotice: msg,
+      logs: [
+        {
+          id: randomId('log'),
+          timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+          phase: aborted ? 'PAUSED' : 'FATAL',
+          status: aborted ? 'skipped' : 'failed',
+          message: msg,
+        },
+        ...initialProgress.logs,
+      ],
     });
     return runId;
   }
+}
+
+export async function resumeHarvestPipeline(options: ResumePipelineOptions): Promise<string> {
+  const { runId, ownerId, scope } = options;
+  const modelPolicy: ModelPolicyConfig = {
+    defaultSystemModel: options.config.defaultSystemModel || 'gemini-3.5-flash-lite',
+    fallbackEnabled: Boolean(options.config.fallbackEnabled),
+    fallbackProvider: options.config.fallbackProvider || 'gemini',
+    fallbackModel: options.config.fallbackModel || 'gemini-4-hydrogen',
+  };
+
+  await updatePipelineRunRecord(runId, { status: 'running' }).catch(() => {});
+
+  const idToken = await getRequiredIdToken();
+  let resumedJob: BackgroundJobProgress | null = null;
+
+  try {
+    const resp = await apiResumeBackgroundJob({
+      runId,
+      idToken,
+      modelPolicy,
+      signal: options.signal,
+      payload: {
+        scope,
+        activeRules: options.activeRules,
+        customSources: options.customSources,
+        mcpConnectors: options.mcpConnectors || [],
+        modelPolicy,
+        mcpAuthTokens: buildMcpTokensMap(options.mcpConnectors || []),
+      },
+    });
+    resumedJob = resp.job;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const missingCheckpoint = /404|not found|No saved checkpoint/i.test(msg);
+    if (!missingCheckpoint) {
+      throw err;
+    }
+
+    // Reconstruct checkpoint cleanly from Firestore when ephemeral disk checkpoint was cleared
+    const existingRun = await fetchPipelineRunRecord(runId);
+    const stageMode: PipelineStageMode =
+      options.stageMode || existingRun?.stageMode || 'full_pipeline';
+    const triggerMode: RunTriggerMode =
+      options.triggerMode || existingRun?.triggerMode || 'daily_batch';
+    const scopedLeads = (options.existingScopeLeads || []).filter(
+      (l) => l.scopeId === scope.scopeId,
+    );
+    const pendingIdSet = new Set(existingRun?.pendingLeadIds || []);
+    let remainingLeads =
+      pendingIdSet.size > 0
+        ? scopedLeads.filter((l) => pendingIdSet.has(l.leadId))
+        : selectStageLeadsFromScope({
+            existingScopeLeads: scopedLeads,
+            scopeId: scope.scopeId,
+            maxBatch: Math.min(500, Math.max(10, scope.maxLeadsPerRun || 100)),
+            stageMode,
+          });
+
+    // If Stage 1 was running with zero saved leads or full_pipeline had partial leads, handle appropriately
+    const isStage1Flow =
+      stageMode === 'full_pipeline' || stageMode === 'stage_1_discover';
+    let effectiveStageMode: PipelineStageMode = stageMode;
+    let initialItems:
+      | Array<{
+          candidate: DiscoveredCandidate;
+          existingLead?: LeadMasterRecord;
+          storedPages?: CrawledPageData[];
+        }>
+      | undefined;
+
+    if (remainingLeads.length > 0) {
+      if (effectiveStageMode === 'full_pipeline') {
+        effectiveStageMode = 'from_stage_2_to_4';
+      }
+      const needsStoredPages =
+        effectiveStageMode === 'stage_3_audit' ||
+        effectiveStageMode === 'stage_4_enrich' ||
+        effectiveStageMode === 'from_stage_3_to_4';
+      initialItems = await preloadInitialItemsWithPages(remainingLeads, needsStoredPages, 5);
+    } else if (!isStage1Flow) {
+      throw new Error(
+        'All queued leads from this run have already finished processing.',
+      );
+    }
+
+    const startResp = await apiStartBackgroundJob({
+      idToken,
+      modelPolicy,
+      signal: options.signal,
+      payload: {
+        runId,
+        jobType: 'pipeline',
+        scope,
+        allScopes: options.allScopes || [scope],
+        activeRules: options.activeRules,
+        customSources: options.customSources,
+        mcpConnectors: options.mcpConnectors || [],
+        modelPolicy,
+        triggerMode,
+        stageMode: effectiveStageMode,
+        existingDomains: scopedLeads.map((l) => l.domain).filter(Boolean),
+        initialItems,
+        useApplicableMcpConnectors: true,
+        mcpAuthTokens: buildMcpTokensMap(options.mcpConnectors || []),
+      },
+    });
+    resumedJob = startResp.job;
+  }
+
+  if (resumedJob) {
+    await monitorAndSyncBackgroundJob({
+      ownerId,
+      runId,
+      scopeId: scope.scopeId,
+      initialJob: resumedJob,
+      signal: options.signal,
+      onProgress: options.onProgress,
+    });
+  }
+
+  return runId;
 }
 
 /**
@@ -2066,8 +1528,8 @@ export async function enrichSingleLeadDirect(params: {
 }
 
 /**
- * Enriches a batch of pending leads in-place with controlled concurrency (2 workers)
- * so operators can resolve all pending enrichments with one click.
+ * Enriches a batch of pending leads in the background on Node.js with persistent
+ * checkpoints so browser throttling, reload, or pausing never repeats completed leads.
  */
 export async function enrichPendingLeadsBatch(params: {
   ownerId: string;
@@ -2077,66 +1539,173 @@ export async function enrichPendingLeadsBatch(params: {
   activeRules: GateRuleRecord[];
   mcpConnectors?: McpConnectorRecord[];
   signal?: AbortSignal;
-  onProgress?: (status: {
-    completed: number;
-    total: number;
-    succeeded: number;
-    failed: number;
-    currentDomain: string;
-  }) => void;
-}): Promise<{ succeeded: number; failed: number }> {
+  onProgress?: (status: BulkEnrichProgress) => void;
+  onDeltasSynced?: () => void;
+}): Promise<{ succeeded: number; failed: number; aborted?: boolean; runId?: string }> {
   const queue = params.leads.filter(
     (l) =>
       l.qualificationTier === 'TIER_1_CLEAN' ||
       l.qualificationTier === 'TIER_2_OVERCAP',
   );
-  const total = queue.length;
-  if (total === 0) {
-    return { succeeded: 0, failed: 0 };
+  if (queue.length === 0) {
+    return { succeeded: 0, failed: 0, aborted: false };
   }
-  let completed = 0;
-  let succeeded = 0;
-  let failed = 0;
 
-  const workers = Math.min(2, Math.max(1, total));
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (queue.length > 0 && !params.signal?.aborted) {
-        const next = queue.shift();
-        if (!next) break;
-        params.onProgress?.({
-          completed,
-          total,
-          succeeded,
-          failed,
-          currentDomain: next.domain,
-        });
-        try {
-          await enrichSingleLeadDirect({
-            ownerId: params.ownerId,
-            lead: next,
-            scope: params.scope,
-            config: params.config,
-            activeRules: params.activeRules,
-            mcpConnectors: params.mcpConnectors,
-            signal: params.signal,
-          });
-          succeeded += 1;
-        } catch {
-          failed += 1;
-        } finally {
-          completed += 1;
-          params.onProgress?.({
-            completed,
-            total,
-            succeeded,
-            failed,
-            currentDomain: next.domain,
-          });
-        }
-      }
-    }),
-  );
+  const runId = randomId('enr_batch');
+  const scopeId = params.scope?.scopeId || queue[0].scopeId;
+  const effectiveScope: HarvestScopeRecord = params.scope || {
+    scopeId,
+    ownerId: params.ownerId,
+    name: 'Qualified Enrichment Batch',
+    description: '',
+    targetDomain: '',
+    entityLabel: 'Company',
+    templateKey: 'custom',
+    defaultPurposeCode: '',
+    aiMode: params.config?.aiMode || 'lite_hybrid',
+    status: 'active',
+    maxLeadsPerRun: queue.length,
+    concurrency: 2,
+    autoEnrichTier1And2: true,
+    enableSearchGrounding: true,
+    enabledSources: [],
+    evaluatorPromptContext: '',
+  };
 
-  return { succeeded, failed };
+  const modelPolicy: ModelPolicyConfig = {
+    defaultSystemModel: params.config?.defaultSystemModel || 'gemini-3.5-flash-lite',
+    fallbackEnabled: Boolean(params.config?.fallbackEnabled),
+    fallbackProvider: params.config?.fallbackProvider || 'gemini',
+    fallbackModel: params.config?.fallbackModel || 'gemini-4-hydrogen',
+  };
+
+  params.onProgress?.({
+    runId,
+    completed: 0,
+    total: queue.length,
+    succeeded: 0,
+    failed: 0,
+    currentDomain: queue[0].domain,
+  });
+
+  const initialItems = await preloadInitialItemsWithPages(queue, true, 5);
+  const idToken = await getRequiredIdToken();
+  const startResp = await apiStartBackgroundJob({
+    idToken,
+    modelPolicy,
+    signal: params.signal,
+    payload: {
+      runId,
+      jobType: 'enrich_pending_batch',
+      scope: effectiveScope,
+      allScopes: [effectiveScope],
+      activeRules: params.activeRules,
+      customSources: [],
+      mcpConnectors: params.mcpConnectors || [],
+      modelPolicy,
+      triggerMode: 'stage_run',
+      stageMode: 'stage_4_enrich',
+      initialItems,
+      useApplicableMcpConnectors: true,
+      mcpAuthTokens: buildMcpTokensMap(params.mcpConnectors || []),
+    },
+  });
+
+  const finalJob = await monitorAndSyncBackgroundJob({
+    ownerId: params.ownerId,
+    runId,
+    scopeId,
+    initialJob: startResp.job,
+    signal: params.signal,
+    onBatchProgress: params.onProgress,
+    onDeltasSynced: params.onDeltasSynced,
+  });
+
+  return {
+    runId,
+    succeeded: finalJob?.enrichedCount ?? 0,
+    failed: finalJob?.failedCount ?? 0,
+    aborted: finalJob?.status === 'aborted',
+  };
+}
+
+export async function resumeBatchEnrichJob(params: {
+  ownerId: string;
+  runId: string;
+  fallbackLeads: LeadMasterRecord[];
+  scope?: HarvestScopeRecord | null;
+  config?: DailyConfigRecord | null;
+  activeRules: GateRuleRecord[];
+  mcpConnectors?: McpConnectorRecord[];
+  signal?: AbortSignal;
+  onProgress?: (status: BulkEnrichProgress) => void;
+  onDeltasSynced?: () => void;
+}): Promise<{ succeeded: number; failed: number; aborted?: boolean; runId: string }> {
+  const modelPolicy: ModelPolicyConfig = {
+    defaultSystemModel: params.config?.defaultSystemModel || 'gemini-3.5-flash-lite',
+    fallbackEnabled: Boolean(params.config?.fallbackEnabled),
+    fallbackProvider: params.config?.fallbackProvider || 'gemini',
+    fallbackModel: params.config?.fallbackModel || 'gemini-4-hydrogen',
+  };
+
+  const idToken = await getRequiredIdToken();
+  try {
+    const resp = await apiResumeBackgroundJob({
+      runId: params.runId,
+      idToken,
+      modelPolicy,
+      signal: params.signal,
+      payload: {
+        scope: params.scope || undefined,
+        activeRules: params.activeRules,
+        mcpConnectors: params.mcpConnectors || [],
+        modelPolicy,
+        mcpAuthTokens: buildMcpTokensMap(params.mcpConnectors || []),
+      },
+    });
+
+    const finalJob = await monitorAndSyncBackgroundJob({
+      ownerId: params.ownerId,
+      runId: params.runId,
+      scopeId: resp.job.scopeId,
+      initialJob: resp.job,
+      signal: params.signal,
+      onBatchProgress: params.onProgress,
+      onDeltasSynced: params.onDeltasSynced,
+    });
+    return {
+      runId: params.runId,
+      succeeded: finalJob?.enrichedCount ?? resp.job.enrichedCount,
+      failed: finalJob?.failedCount ?? resp.job.failedCount,
+      aborted: finalJob?.status === 'aborted',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/404|not found|No saved checkpoint/i.test(msg)) {
+      throw err;
+    }
+    const pendingFallback = params.fallbackLeads.filter(
+      (l) =>
+        (l.qualificationTier === 'TIER_1_CLEAN' ||
+          l.qualificationTier === 'TIER_2_OVERCAP') &&
+        l.pipelineStatus !== 'ENRICHED',
+    );
+    const restarted = await enrichPendingLeadsBatch({
+      ownerId: params.ownerId,
+      leads: pendingFallback,
+      scope: params.scope,
+      config: params.config,
+      activeRules: params.activeRules,
+      mcpConnectors: params.mcpConnectors,
+      signal: params.signal,
+      onProgress: params.onProgress,
+      onDeltasSynced: params.onDeltasSynced,
+    });
+    return {
+      succeeded: restarted.succeeded,
+      failed: restarted.failed,
+      aborted: restarted.aborted,
+      runId: restarted.runId || params.runId,
+    };
+  }
 }

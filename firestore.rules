@@ -246,18 +246,24 @@ service cloud.firestore {
     }
 
     function canAdminRun(runId) {
-      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) &&
-        canAdminRunData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data);
+      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) && (
+        isGlobalAdmin() ||
+        canAdminRunData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data)
+      );
     }
 
     function canViewRun(runId) {
-      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) &&
-        canViewRunData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data);
+      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) && (
+        isGlobalAdmin() ||
+        canViewRunData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data)
+      );
     }
 
     function canRunPipeline(runId) {
-      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) &&
-        canRunPipelineData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data);
+      return exists(/databases/$(database)/documents/pipelineRuns/$(runId)) && (
+        isGlobalAdmin() ||
+        canRunPipelineData(get(/databases/$(database)/documents/pipelineRuns/$(runId)).data)
+      );
     }
 
     // --- Entity Validation Blueprints (Pillar 2) ---
@@ -349,6 +355,7 @@ service cloud.firestore {
         'discoverySourceCount', 'crawlPagesCount', 'contactsCount', 'mxValid',
         'estimatedTicketUsd', 'estimatedHeadcount', 'annualSavingsUsd', 'annualSavingsInr',
         'purposeCode', 'legalName', 'cin', 'entityType', 'llpin', 'gstin', 'pan',
+        'companyStatus', 'mcaConfidence', 'statusFlagged',
         'primaryEmail', 'primaryPhone', 'annualTurnover', 'forumSourcesCount', 'summary', 'usedFallback', 'activeProvider',
         'activeModel', 'modelNotice', 'lifecycleStage', 'lifecycleNotes', 'crmExternalUrl',
         'lastMcpSyncAt', 'mcpEnrichedCount', 'competitorTags', 'competitorEvidence', 'createdAt', 'updatedAt'
@@ -373,6 +380,9 @@ service cloud.firestore {
       data.estimatedHeadcount is int && data.estimatedHeadcount >= 0 &&
       data.annualSavingsUsd is number && data.annualSavingsUsd >= 0 &&
       data.annualSavingsInr is number && data.annualSavingsInr >= 0 &&
+      (!('companyStatus' in data) || isMaxStr(data.companyStatus, 60)) &&
+      (!('mcaConfidence' in data) || isMaxStr(data.mcaConfidence, 16)) &&
+      (!('statusFlagged' in data) || data.statusFlagged is bool) &&
       isMaxStr(data.summary, 1500) &&
       (!('lifecycleStage' in data) || data.lifecycleStage in ['NEW', 'ENRICHING', 'QUALIFIED', 'OUTREACH', 'ENGAGED', 'PROPOSAL', 'WON', 'NURTURE', 'DISQUALIFIED']) &&
       (!('lifecycleNotes' in data) || isMaxStr(data.lifecycleNotes, 1500)) &&
@@ -556,7 +566,9 @@ service cloud.firestore {
         'discoveredCount', 'dedupedCount', 'crawledCount', 'tier1Count', 'tier2Count',
         'tier3Count', 'tier4Count', 'enrichedCount', 'contactsFoundCount', 'failedCount',
         'primaryModel', 'usedFallback', 'fallbackCount', 'fallbackProvider',
-        'fallbackModel', 'modelNotice', 'createdAt', 'updatedAt'
+        'fallbackModel', 'modelNotice',
+        'stageMode', 'currentPhase', 'checkpointTotal', 'checkpointCompleted', 'pendingLeadIds',
+        'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.runId) &&
       isStr(data.ownerId, 1, 128) &&
@@ -581,6 +593,11 @@ service cloud.firestore {
       isStr(data.fallbackProvider, 0, 40) &&
       isStr(data.fallbackModel, 0, 120) &&
       isStr(data.modelNotice, 0, 500) &&
+      (!('stageMode' in data) || data.stageMode in ['full_pipeline', 'stage_1_discover', 'stage_2_crawl', 'stage_3_audit', 'stage_4_enrich', 'from_stage_2_to_4', 'from_stage_3_to_4']) &&
+      (!('currentPhase' in data) || isStr(data.currentPhase, 0, 80)) &&
+      (!('checkpointTotal' in data) || (data.checkpointTotal is int && data.checkpointTotal >= 0 && data.checkpointTotal <= 5000)) &&
+      (!('checkpointCompleted' in data) || (data.checkpointCompleted is int && data.checkpointCompleted >= 0 && data.checkpointCompleted <= 5000)) &&
+      (!('pendingLeadIds' in data) || isStrList(data.pendingLeadIds, 500)) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -601,16 +618,16 @@ service cloud.firestore {
       isValidId(data.scopeId) &&
       data.sheetCategory in ['runOverview', 'leadMaster', 'discoverySources', 'crawlEvidence', 'gateAudit', 'leadEnrichment', 'leadContacts'] &&
       data.outcome in ['WORKED', 'FAILED', 'SKIPPED'] &&
-      isStr(data.phase, 0, 60) &&
+      isStr(data.phase, 0, 120) &&
       isStr(data.leadId, 0, 128) &&
-      isStr(data.domain, 0, 255) &&
-      isStr(data.companyName, 0, 240) &&
-      isStr(data.badge, 0, 80) &&
-      isStr(data.summary, 0, 1000) &&
-      isStr(data.errorReason, 0, 1000) &&
-      isStr(data.metricsText, 0, 600) &&
+      isStr(data.domain, 0, 400) &&
+      isStr(data.companyName, 0, 400) &&
+      isStr(data.badge, 0, 160) &&
+      isStr(data.summary, 0, 3000) &&
+      isStr(data.errorReason, 0, 3000) &&
+      isStr(data.metricsText, 0, 1500) &&
       data.usedFallback is bool &&
-      isStr(data.activeModel, 0, 120) &&
+      isStr(data.activeModel, 0, 200) &&
       data.createdAt is timestamp;
     }
 
@@ -779,14 +796,14 @@ service cloud.firestore {
       isStr(data.actorUid, 1, 128) &&
       isStr(data.actorEmail, 1, 200) &&
       isMaxStr(data.actorRole, 80) &&
-      data.category in ['scope', 'rule', 'source', 'access_grant', 'ai_policy', 'mcp', 'database_sync', 'system'] &&
+      data.category in ['scope', 'rule', 'gate_rule', 'source', 'custom_source', 'access_grant', 'access_control', 'ai_policy', 'mcp', 'mcp_connector', 'database_sync', 'system'] &&
       data.action in ['create', 'update', 'delete', 'sync', 'config'] &&
       isMaxStr(data.targetId, 200) &&
       isMaxStr(data.targetName, 240) &&
       (!('scopeId' in data) || isMaxStr(data.scopeId, 128)) &&
       isMaxStr(data.summary, 1000) &&
-      isMaxStr(data.beforeJson, 6000) &&
-      isMaxStr(data.afterJson, 6000) &&
+      isMaxStr(data.beforeJson, 8000) &&
+      isMaxStr(data.afterJson, 8000) &&
       data.createdAt is timestamp;
     }
 
@@ -797,8 +814,8 @@ service cloud.firestore {
       ]) && data.keys().hasOnly([
         'logId', 'ownerId', 'runId', 'scopeId', 'timestamp', 'level',
         'subsystem', 'message', 'method', 'path', 'status', 'durationMs',
-        'provider', 'model', 'targetUrl', 'domain', 'actorEmail', 'details',
-        'createdAt'
+        'provider', 'model', 'targetUrl', 'domain', 'leadId', 'actorEmail',
+        'details', 'stack', 'createdAt'
       ]) &&
       isValidId(data.logId) &&
       isStr(data.ownerId, 1, 128) &&
@@ -810,14 +827,16 @@ service cloud.firestore {
       isMaxStr(data.message, 1000) &&
       (!('method' in data) || isMaxStr(data.method, 16)) &&
       (!('path' in data) || isMaxStr(data.path, 400)) &&
-      (!('status' in data) || (data.status is int && data.status >= 0 && data.status <= 999)) &&
-      (!('durationMs' in data) || (data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000)) &&
+      (!('status' in data) || data.status == null || (data.status is int && data.status >= 0 && data.status <= 999)) &&
+      (!('durationMs' in data) || data.durationMs == null || (data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000)) &&
       (!('provider' in data) || isMaxStr(data.provider, 80)) &&
       (!('model' in data) || isMaxStr(data.model, 120)) &&
       (!('targetUrl' in data) || isMaxStr(data.targetUrl, 600)) &&
       (!('domain' in data) || isMaxStr(data.domain, 255)) &&
+      (!('leadId' in data) || isMaxStr(data.leadId, 128)) &&
       (!('actorEmail' in data) || isMaxStr(data.actorEmail, 200)) &&
-      (!('details' in data) || isMaxStr(data.details, 2500)) &&
+      (!('details' in data) || isMaxStr(data.details, 4000)) &&
+      (!('stack' in data) || isMaxStr(data.stack, 2000)) &&
       data.createdAt is timestamp;
     }
 
@@ -1033,13 +1052,15 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            existing().status == 'running' &&
+            existing().status in ['running', 'aborted', 'failed'] &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'discoveredCount', 'dedupedCount', 'crawledCount',
               'tier1Count', 'tier2Count', 'tier3Count', 'tier4Count',
               'enrichedCount', 'contactsFoundCount', 'failedCount',
               'usedFallback', 'fallbackCount', 'fallbackProvider',
-              'fallbackModel', 'modelNotice', 'updatedAt'
+              'fallbackModel', 'modelNotice',
+              'stageMode', 'currentPhase', 'checkpointTotal', 'checkpointCompleted', 'pendingLeadIds',
+              'updatedAt'
             ])
           ) ||
           isAdmin()

@@ -5,13 +5,16 @@ import {
   Layers,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Sparkles,
+  Square,
   Swords,
   Trash2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { formatShortDateTime, toDateSafe } from '../lib/firestoreStore.ts';
+import type { BulkEnrichProgress } from '../lib/pipelineRunner.ts';
 import {
   computeBulkDeleteSummary,
   selectLeadsForScopeRun,
@@ -26,20 +29,13 @@ import {
   isCrossBorderFxScope,
 } from '../shared/scopeMode.ts';
 import type {
+  BackgroundJobProgress,
   HarvestScopeRecord,
   LeadMasterRecord,
   PipelineRunRecord,
   UrlFilterState,
 } from '../shared/types.ts';
 import { SharedFilterBar } from './SharedFilterBar.tsx';
-
-interface BulkEnrichProgress {
-  completed: number;
-  total: number;
-  succeeded: number;
-  failed: number;
-  currentDomain: string;
-}
 
 interface BulkDeleteProgress {
   completed: number;
@@ -71,6 +67,9 @@ interface LeadMasterViewProps {
   onSelectLead: (lead: LeadMasterRecord) => void;
   onEnrichLead?: (lead: LeadMasterRecord) => Promise<void>;
   onEnrichPendingLeads?: (pendingLeads: LeadMasterRecord[]) => Promise<void>;
+  onStopBatchEnrich?: () => void;
+  resumableBatchEnrichJobs?: BackgroundJobProgress[];
+  onResumeBatchEnrich?: (job: BackgroundJobProgress) => Promise<void> | void;
   onDeleteLead?: (lead: LeadMasterRecord) => Promise<void>;
   onDeleteLeadsBulk?: (leadsToDelete: LeadMasterRecord[], label?: string) => Promise<void>;
   onReAuditAndEnrichLeads?: (
@@ -132,6 +131,9 @@ export function LeadMasterView({
   onSelectLead,
   onEnrichLead,
   onEnrichPendingLeads,
+  onStopBatchEnrich,
+  resumableBatchEnrichJobs = [],
+  onResumeBatchEnrich,
   onDeleteLead,
   onDeleteLeadsBulk,
   onReAuditAndEnrichLeads,
@@ -295,6 +297,13 @@ export function LeadMasterView({
     (l) => isQualifiedLead(l) && l.pipelineStatus !== 'ENRICHED',
   );
   const scopeNameById = new Map(scopes.map((s) => [s.scopeId, s.name]));
+  const resumableBatchJob = useMemo(() => {
+    if (!resumableBatchEnrichJobs || resumableBatchEnrichJobs.length === 0) return null;
+    if (effectiveScopeId) {
+      return resumableBatchEnrichJobs.find((j) => j.scopeId === effectiveScopeId) || null;
+    }
+    return resumableBatchEnrichJobs[0] || null;
+  }, [resumableBatchEnrichJobs, effectiveScopeId]);
   const isBusy = Boolean(bulkEnrichProgress || bulkDeleteProgress || isPipelineRunning);
 
   return (
@@ -352,6 +361,28 @@ export function LeadMasterView({
                   Enrich Pending ({pendingFiltered.length})
                 </>
               )}
+            </button>
+          )}
+          {canRun && bulkEnrichProgress && onStopBatchEnrich && (
+            <button
+              type="button"
+              onClick={onStopBatchEnrich}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#D97706] text-white rounded-md hover:bg-[#B45309] whitespace-nowrap"
+              title="Pause batch enrichment and save current checkpoint"
+            >
+              <Square className="w-3.5 h-3.5" />
+              Pause
+            </button>
+          )}
+          {canRun && !bulkEnrichProgress && !bulkDeleteProgress && resumableBatchJob && onResumeBatchEnrich && (
+            <button
+              type="button"
+              onClick={() => onResumeBatchEnrich(resumableBatchJob)}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#D97706] text-white rounded-md hover:bg-[#B45309] whitespace-nowrap"
+              title="Resume paused batch enrichment from saved checkpoint"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Resume Enrich ({resumableBatchJob.processedCandidates}/{resumableBatchJob.totalCandidates})
             </button>
           )}
           {isAdmin && (

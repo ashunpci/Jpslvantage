@@ -13,6 +13,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  Play,
   PlayCircle,
   Plug,
   PlusCircle,
@@ -83,12 +84,25 @@ import {
 } from './lib/firestoreStore.ts';
 import { getMcpConnectorToken, setMcpConnectorToken } from './lib/mcpSecrets.ts';
 import {
+  attachToBackgroundJob,
+  attachToBatchEnrichJob,
   enrichPendingLeadsBatch,
   enrichSingleLeadDirect,
+  resumeBatchEnrichJob,
+  resumeHarvestPipeline,
   runHarvestPipeline,
+  syncFinishedBackgroundJob,
+  type BulkEnrichProgress,
   type LivePipelineProgress,
+  type ResumablePipelineRunInfo,
 } from './lib/pipelineRunner.ts';
-import { apiDownloadProductDoc, apiDownloadXlsx, apiFetchJson } from './lib/safeJson.ts';
+import {
+  apiDismissBackgroundJob,
+  apiDownloadProductDoc,
+  apiDownloadXlsx,
+  apiFetchJson,
+  apiListBackgroundJobs,
+} from './lib/safeJson.ts';
 import { BUILTIN_DISCOVERY_SOURCES } from './shared/catalog.ts';
 import { buildCompanyContactRows } from './shared/companyContacts.ts';
 import { getApplicableMcpConnectorsForScope } from './shared/mcpApplicability.ts';
@@ -103,6 +117,7 @@ import type {
   AssistantAction,
   AssistantScopeContext,
   AssistantTabId,
+  BackgroundJobProgress,
   CustomSourceRecord,
   DailyConfigRecord,
   DatabaseSyncReport,
@@ -247,13 +262,7 @@ function PortalShell() {
   const [justCreatedScopeId, setJustCreatedScopeId] = useState<string>('');
   const [dossierRefreshKey, setDossierRefreshKey] = useState(0);
   const [enrichingLeadIds, setEnrichingLeadIds] = useState<Record<string, boolean>>({});
-  const [bulkEnrichProgress, setBulkEnrichProgress] = useState<{
-    completed: number;
-    total: number;
-    succeeded: number;
-    failed: number;
-    currentDomain: string;
-  } | null>(null);
+  const [bulkEnrichProgress, setBulkEnrichProgress] = useState<BulkEnrichProgress | null>(null);
   const [deletingLeadIds, setDeletingLeadIds] = useState<Record<string, boolean>>({});
   const [bulkDeleteProgress, setBulkDeleteProgress] = useState<{
     completed: number;
@@ -263,11 +272,16 @@ function PortalShell() {
     currentLeadId: string;
   } | null>(null);
   const [liveProgress, setLiveProgress] = useState<LivePipelineProgress | null>(null);
+  const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJobProgress[]>([]);
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
+  const [dismissedResumeIds, setDismissedResumeIds] = useState<string[]>([]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [downloadingProductDoc, setDownloadingProductDoc] = useState(false);
   const [syncingDatabases, setSyncingDatabases] = useState(false);
   const [lastSyncReport, setLastSyncReport] = useState<DatabaseSyncReport | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const batchEnrichAbortRef = useRef<AbortController | null>(null);
+  const autoAttachedRunsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
 
   const selectedLead = useMemo(
@@ -332,6 +346,8 @@ function PortalShell() {
         setMcpConnectors([]);
         setContacts([]);
         setAccessGrants([]);
+        setBackgroundJobs([]);
+        autoAttachedRunsRef.current.clear();
       }
     });
     return unsub;
@@ -425,6 +441,45 @@ function PortalShell() {
     },
     [basePermissions.hasAccess, basePermissions.isAdmin, basePermissions.allScopes, leads],
   );
+
+  const refreshBackgroundJobs = useCallback(async (): Promise<BackgroundJobProgress[]> => {
+    if (!user || !basePermissions.hasAccess) return [];
+    try {
+      const idToken = await user.getIdToken();
+      const resp = await apiListBackgroundJobs({
+        idToken,
+        activePersona: permissions.userType,
+      });
+      if (resp.ok && Array.isArray(resp.jobs)) {
+        setBackgroundJobs(resp.jobs);
+        return resp.jobs;
+      }
+    } catch {
+      // Non-fatal background poll
+    }
+    return [];
+  }, [user, basePermissions.hasAccess, permissions.userType]);
+
+  // Load persisted dismissed-resume IDs per user
+  useEffect(() => {
+    if (!uid) {
+      setDismissedResumeIds([]);
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(`jv_dismissed_resumes:${uid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setDismissedResumeIds(parsed.filter((id): id is string => typeof id === 'string'));
+          return;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setDismissedResumeIds([]);
+  }, [uid]);
 
   // Bootstrap shared workspace & subscribe to Firestore collections strictly after permission check
   // Uses basePermissions so stepping down active working role never breaks live Firestore snapshots
@@ -637,6 +692,117 @@ function PortalShell() {
     refreshAiHealth,
   ]);
 
+  // On workspace load/reconnect, attach to any background server jobs and flush unsynced deltas
+  useEffect(() => {
+    if (
+      !authReady ||
+      !uid ||
+      !basePermissions.hasAccess ||
+      !grantLoaded ||
+      scopes.length === 0
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    refreshBackgroundJobs().then((jobs) => {
+      if (cancelled || jobs.length === 0) return;
+
+      for (const job of jobs) {
+        if (!job.running && job.unsyncedDeltasCount > 0 && !autoAttachedRunsRef.current.has(job.runId)) {
+          autoAttachedRunsRef.current.add(job.runId);
+          syncFinishedBackgroundJob({
+            ownerId: uid,
+            job,
+            onDeltasSynced: () => refreshContacts(),
+          })
+            .finally(() => {
+              if (!cancelled) {
+                refreshContacts();
+                refreshBackgroundJobs();
+              }
+            });
+        }
+      }
+
+      const activePipelineJob = jobs.find((j) => j.running && j.jobType === 'pipeline');
+      if (
+        activePipelineJob &&
+        !liveProgress?.running &&
+        !autoAttachedRunsRef.current.has(activePipelineJob.runId)
+      ) {
+        autoAttachedRunsRef.current.add(activePipelineJob.runId);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        attachToBackgroundJob({
+          ownerId: uid,
+          job: activePipelineJob,
+          signal: controller.signal,
+          onProgress: (p) => setLiveProgress(p),
+          onDeltasSynced: () => refreshContacts(),
+        }).finally(() => {
+          abortRef.current = null;
+          if (!cancelled) {
+            refreshContacts();
+            refreshBackgroundJobs();
+          }
+        });
+      }
+
+      const activeBatchJob = jobs.find((j) => j.running && j.jobType === 'enrich_pending_batch');
+      if (
+        activeBatchJob &&
+        !bulkEnrichProgress &&
+        !autoAttachedRunsRef.current.has(activeBatchJob.runId)
+      ) {
+        autoAttachedRunsRef.current.add(activeBatchJob.runId);
+        const controller = new AbortController();
+        batchEnrichAbortRef.current = controller;
+        attachToBatchEnrichJob({
+          ownerId: uid,
+          job: activeBatchJob,
+          signal: controller.signal,
+          onProgress: (st) => setBulkEnrichProgress(st),
+          onDeltasSynced: () => refreshContacts(),
+        })
+          .then((summary) => {
+            if (!cancelled) {
+              setDossierRefreshKey((k) => k + 1);
+              showToast(
+                summary.aborted
+                  ? `Paused batch enrichment at checkpoint (${summary.succeeded} enriched).`
+                  : `Background enrichment finished: ${summary.succeeded} enriched.`,
+                summary.aborted ? 'info' : 'success',
+              );
+            }
+          })
+          .finally(() => {
+            batchEnrichAbortRef.current = null;
+            setBulkEnrichProgress(null);
+            if (!cancelled) {
+              refreshContacts();
+              refreshBackgroundJobs();
+            }
+          });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authReady,
+    uid,
+    basePermissions.hasAccess,
+    grantLoaded,
+    scopes.length,
+    liveProgress?.running,
+    bulkEnrichProgress,
+    refreshBackgroundJobs,
+    refreshContacts,
+    showToast,
+  ]);
+
   // Keep contacts synced for both unrestricted and scoped team members
   const leadsWithContactsKey = useMemo(
     () =>
@@ -805,6 +971,7 @@ function PortalShell() {
       } finally {
         abortRef.current = null;
         refreshContacts();
+        refreshBackgroundJobs();
       }
     },
     [
@@ -820,6 +987,130 @@ function PortalShell() {
       leads,
       navigateTo,
       refreshContacts,
+      refreshBackgroundJobs,
+      showToast,
+    ],
+  );
+
+  const handleDismissResumableRun = useCallback(
+    async (runId: string) => {
+      if (!runId || !uid) return;
+      setDismissedResumeIds((prev) => {
+        const next = prev.includes(runId) ? prev : [runId, ...prev].slice(0, 60);
+        try {
+          window.localStorage.setItem(`jv_dismissed_resumes:${uid}`, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+      if (user) {
+        try {
+          const idToken = await user.getIdToken();
+          await apiDismissBackgroundJob({
+            runId,
+            idToken,
+            activePersona: permissions.userType,
+          });
+        } catch {
+          // Ignore 404 for Firestore-only records
+        }
+      }
+      refreshBackgroundJobs();
+      showToast('Dismissed saved checkpoint.', 'info');
+    },
+    [uid, user, permissions.userType, refreshBackgroundJobs, showToast],
+  );
+
+  const handleResumePipelineRun = useCallback(
+    async (info: ResumablePipelineRunInfo) => {
+      if (!uid) return;
+      if (liveProgress?.running) {
+        navigateTo('console', { scopeId: liveProgress.scopeId });
+        showToast('Another pipeline run is already active. Showing live progress.', 'info');
+        return;
+      }
+      const targetScope = scopes.find((s) => s.scopeId === info.scopeId);
+      if (!targetScope) {
+        showToast('Target scope not found for this checkpoint.', 'error');
+        return;
+      }
+      const allowedToRunThisScope =
+        canRunForScope(targetScope.scopeId) ||
+        (permissions.hasAccess && targetScope.ownerId === uid);
+      if (!allowedToRunThisScope) {
+        showToast('Run rights are required to resume this scope.', 'error');
+        return;
+      }
+
+      const effectiveConfig: DailyConfigRecord = config || {
+        configId: uid,
+        ownerId: uid,
+        activeScopeId: targetScope.scopeId,
+        aiMode: targetScope.aiMode || 'lite_hybrid',
+        defaultSystemModel: 'gemini-3.5-flash-lite',
+        fallbackEnabled: false,
+        fallbackProvider: 'gemini',
+        fallbackModel: 'gemini-4-hydrogen',
+        defaultMaxLeadsPerSource: Math.max(100, targetScope.maxLeadsPerRun || 100),
+        defaultConcurrency: targetScope.concurrency || 5,
+        enableSearchGrounding: targetScope.enableSearchGrounding ?? true,
+        autoEnrichTier1And2: targetScope.autoEnrichTier1And2 ?? true,
+      };
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setResumingRunId(info.runId);
+      updateDailyConfig(uid, { activeScopeId: targetScope.scopeId }).catch(() => {});
+      navigateTo('console', { scopeId: targetScope.scopeId });
+
+      const activeRulesForScope = rules.filter(
+        (r) => r.scopeId === targetScope.scopeId && r.enabled && !r.isDeleted,
+      );
+      const scopeLeads = leads.filter((l) => l.scopeId === targetScope.scopeId);
+
+      try {
+        await resumeHarvestPipeline({
+          ownerId: uid,
+          runId: info.runId,
+          scope: targetScope,
+          allScopes: accessibleScopes,
+          config: effectiveConfig,
+          activeRules: activeRulesForScope,
+          customSources,
+          mcpConnectors,
+          existingScopeLeads: scopeLeads,
+          stageMode: info.stageMode,
+          triggerMode: info.triggerMode,
+          signal: controller.signal,
+          onProgress: (p) => setLiveProgress(p),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not resume checkpoint.';
+        showToast(msg, 'error');
+      } finally {
+        abortRef.current = null;
+        setResumingRunId(null);
+        refreshContacts();
+        refreshBackgroundJobs();
+      }
+    },
+    [
+      uid,
+      liveProgress?.running,
+      liveProgress?.scopeId,
+      scopes,
+      canRunForScope,
+      permissions.hasAccess,
+      config,
+      rules,
+      leads,
+      accessibleScopes,
+      customSources,
+      mcpConnectors,
+      navigateTo,
+      refreshContacts,
+      refreshBackgroundJobs,
       showToast,
     ],
   );
@@ -904,6 +1195,9 @@ function PortalShell() {
         (r) => r.scopeId === qualifiedPending[0].scopeId && r.enabled && !r.isDeleted,
       );
 
+      const controller = new AbortController();
+      batchEnrichAbortRef.current = controller;
+
       setBulkEnrichProgress({
         completed: 0,
         total: qualifiedPending.length,
@@ -920,22 +1214,124 @@ function PortalShell() {
           config,
           activeRules: activeRulesForScope,
           mcpConnectors,
+          signal: controller.signal,
           onProgress: (status) => setBulkEnrichProgress(status),
+          onDeltasSynced: () => refreshContacts(),
         });
         setDossierRefreshKey((k) => k + 1);
         await refreshContacts();
-        showToast(
-          `Qualified lead enrichment finished: ${summary.succeeded} enriched${summary.failed > 0 ? `, ${summary.failed} still pending` : ''}.`,
-          summary.succeeded > 0 ? 'success' : 'error',
-        );
+        if (summary.aborted) {
+          showToast(
+            `Batch enrichment paused at ${summary.succeeded}/${qualifiedPending.length} enriched — resume anytime.`,
+            'info',
+          );
+        } else {
+          showToast(
+            `Qualified lead enrichment finished: ${summary.succeeded} enriched${summary.failed > 0 ? `, ${summary.failed} still pending` : ''}.`,
+            summary.succeeded > 0 ? 'success' : 'error',
+          );
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Batch enrichment failed.';
         showToast(msg, 'error');
       } finally {
+        batchEnrichAbortRef.current = null;
         setBulkEnrichProgress(null);
+        refreshBackgroundJobs();
       }
     },
-    [uid, bulkEnrichProgress, canRunForScope, scopes, rules, config, mcpConnectors, refreshContacts, showToast],
+    [
+      uid,
+      bulkEnrichProgress,
+      canRunForScope,
+      scopes,
+      rules,
+      config,
+      mcpConnectors,
+      refreshContacts,
+      refreshBackgroundJobs,
+      showToast,
+    ],
+  );
+
+  const handleStopBatchEnrich = useCallback(() => {
+    batchEnrichAbortRef.current?.abort();
+    showToast('Pausing batch enrichment cleanly at checkpoint...', 'info');
+  }, [showToast]);
+
+  const handleResumeBatchEnrich = useCallback(
+    async (job: BackgroundJobProgress) => {
+      if (!uid || bulkEnrichProgress) return;
+      if (!canRunForScope(job.scopeId)) {
+        showToast('Run rights are required to resume enrichment for this scope.', 'error');
+        return;
+      }
+
+      const targetScope = scopes.find((s) => s.scopeId === job.scopeId) || null;
+      const activeRulesForScope = rules.filter(
+        (r) => r.scopeId === job.scopeId && r.enabled && !r.isDeleted,
+      );
+      const fallbackLeads = leads.filter((l) => l.scopeId === job.scopeId);
+
+      const controller = new AbortController();
+      batchEnrichAbortRef.current = controller;
+      setBulkEnrichProgress({
+        runId: job.runId,
+        completed: job.processedCandidates,
+        total: job.totalCandidates,
+        succeeded: job.enrichedCount,
+        failed: job.failedCount,
+        currentDomain: job.currentDomain || job.scopeName,
+      });
+
+      try {
+        const summary = await resumeBatchEnrichJob({
+          ownerId: uid,
+          runId: job.runId,
+          fallbackLeads,
+          scope: targetScope,
+          config,
+          activeRules: activeRulesForScope,
+          mcpConnectors,
+          signal: controller.signal,
+          onProgress: (st) => setBulkEnrichProgress(st),
+          onDeltasSynced: () => refreshContacts(),
+        });
+        setDossierRefreshKey((k) => k + 1);
+        await refreshContacts();
+        if (summary.aborted) {
+          showToast(
+            `Batch enrichment paused at checkpoint (${summary.succeeded} enriched).`,
+            'info',
+          );
+        } else {
+          showToast(
+            `Resumed batch enrichment finished: ${summary.succeeded} enriched${summary.failed > 0 ? `, ${summary.failed} pending` : ''}.`,
+            'success',
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not resume batch enrichment.';
+        showToast(msg, 'error');
+      } finally {
+        batchEnrichAbortRef.current = null;
+        setBulkEnrichProgress(null);
+        refreshBackgroundJobs();
+      }
+    },
+    [
+      uid,
+      bulkEnrichProgress,
+      canRunForScope,
+      scopes,
+      rules,
+      leads,
+      config,
+      mcpConnectors,
+      refreshContacts,
+      refreshBackgroundJobs,
+      showToast,
+    ],
   );
 
   const handleDeleteLead = useCallback(
@@ -2208,6 +2604,95 @@ function PortalShell() {
 
   const isPipelineRunning = Boolean(liveProgress?.running);
 
+  const resumablePipelineRuns = useMemo<ResumablePipelineRunInfo[]>(() => {
+    const dismissedSet = new Set(dismissedResumeIds);
+    const serverByRunId = new Map<string, BackgroundJobProgress>();
+    const serverRunningIds = new Set<string>();
+    for (const j of backgroundJobs) {
+      serverByRunId.set(j.runId, j);
+      if (j.running) serverRunningIds.add(j.runId);
+    }
+
+    const itemsByRunId = new Map<string, ResumablePipelineRunInfo>();
+
+    for (const j of backgroundJobs) {
+      if (j.jobType !== 'pipeline' || j.running || !j.resumable || j.status === 'completed') {
+        continue;
+      }
+      if (dismissedSet.has(j.runId) || !canRunForScope(j.scopeId)) continue;
+      if (liveProgress?.running && liveProgress.runId === j.runId) continue;
+      itemsByRunId.set(j.runId, {
+        runId: j.runId,
+        scopeId: j.scopeId,
+        scopeName: j.scopeName,
+        stageMode: j.stageMode,
+        triggerMode: j.triggerMode,
+        status: j.status,
+        phaseLabel: j.phaseLabel,
+        processedCount: j.processedCandidates,
+        totalCount: j.totalCandidates,
+        pendingLeadIds: j.pendingLeadIds || [],
+        hasServerCheckpoint: true,
+        updatedAt: j.updatedAt,
+      });
+    }
+
+    for (const r of runs) {
+      if (itemsByRunId.has(r.runId)) continue;
+      if (dismissedSet.has(r.runId) || !canRunForScope(r.scopeId)) continue;
+      if (liveProgress?.running && liveProgress.runId === r.runId) continue;
+      if (serverRunningIds.has(r.runId)) continue;
+      if (r.status === 'completed') continue;
+
+      const hasExplicitPending = Array.isArray(r.pendingLeadIds) && r.pendingLeadIds.length > 0;
+      const hasCheckpointedStage = Boolean(r.stageMode) && (r.status === 'aborted' || r.status === 'failed' || r.status === 'running');
+      if (!hasExplicitPending && !hasCheckpointedStage) continue;
+
+      const totalCount =
+        r.checkpointTotal ??
+        ((r.checkpointCompleted || 0) + (r.pendingLeadIds?.length || 0));
+      const processedCount = r.checkpointCompleted || 0;
+
+      itemsByRunId.set(r.runId, {
+        runId: r.runId,
+        scopeId: r.scopeId,
+        scopeName: r.scopeName,
+        stageMode: r.stageMode || 'full_pipeline',
+        triggerMode: r.triggerMode,
+        status: r.status === 'running' ? 'aborted' : r.status,
+        phaseLabel:
+          r.status === 'failed'
+            ? 'Failed (Checkpoint Saved — Can Resume)'
+            : 'Paused at Checkpoint (Ready to Resume)',
+        processedCount,
+        totalCount,
+        pendingLeadIds: r.pendingLeadIds || [],
+        hasServerCheckpoint: false,
+      });
+    }
+
+    return Array.from(itemsByRunId.values()).slice(0, 12);
+  }, [backgroundJobs, runs, dismissedResumeIds, canRunForScope, liveProgress?.running, liveProgress?.runId]);
+
+  const resumableBatchEnrichJobs = useMemo(
+    () =>
+      backgroundJobs.filter(
+        (j) =>
+          j.jobType === 'enrich_pending_batch' &&
+          !j.running &&
+          j.resumable &&
+          j.status !== 'completed' &&
+          !dismissedResumeIds.includes(j.runId) &&
+          canRunForScope(j.scopeId),
+      ),
+    [backgroundJobs, dismissedResumeIds, canRunForScope],
+  );
+
+  const activeScopeResumableRun = useMemo(
+    () => resumablePipelineRuns.find((r) => r.scopeId === activeScopeId) || null,
+    [resumablePipelineRuns, activeScopeId],
+  );
+
   const currentBreadcrumb = TAB_DISPLAY_LABELS[filters.tab] || { label: 'Home' };
 
   const handleMobileNavigate = (tab: NavTab) => {
@@ -2574,8 +3059,9 @@ function PortalShell() {
               <button
                 type="button"
                 onClick={() => handleNavigate('console')}
-                className="inline-flex items-center justify-center h-9 sm:h-8 px-2.5 sm:px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0 tabular-nums"
+                className="inline-flex items-center justify-center gap-1.5 h-9 sm:h-8 px-2.5 sm:px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0 tabular-nums"
               >
+                <span className="w-2 h-2 rounded-full bg-emerald-300 animate-pulse shrink-0" />
                 <span className="sm:hidden">
                   {liveProgress?.processedCandidates}/{liveProgress?.totalCandidates}
                 </span>
@@ -2585,13 +3071,28 @@ function PortalShell() {
               </button>
             ) : (
               canRunForScope(activeScopeId) && (
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('console')}
-                  className="hidden sm:inline-flex items-center justify-center h-8 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
-                >
-                  Run
-                </button>
+                <div className="hidden sm:inline-flex items-center gap-1.5 shrink-0">
+                  {activeScopeResumableRun && (
+                    <button
+                      type="button"
+                      disabled={resumingRunId === activeScopeResumableRun.runId}
+                      onClick={() => handleResumePipelineRun(activeScopeResumableRun)}
+                      className="inline-flex items-center justify-center gap-1 h-8 px-3 text-xs font-semibold bg-amber-600 text-white rounded-md hover:bg-amber-700 disabled:opacity-60 whitespace-nowrap"
+                      title={`Resume paused run at ${activeScopeResumableRun.processedCount}/${activeScopeResumableRun.totalCount}`}
+                    >
+                      <Play className="w-3 h-3" />
+                      Resume ({activeScopeResumableRun.processedCount}/
+                      {activeScopeResumableRun.totalCount || '?'})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('console')}
+                    className="inline-flex items-center justify-center h-8 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] whitespace-nowrap shrink-0"
+                  >
+                    Run
+                  </button>
+                </div>
               )
             )}
 
@@ -2660,6 +3161,9 @@ function PortalShell() {
               onRunScope={(scope) =>
                 executePipeline({ scope, triggerMode: 'daily_batch' })
               }
+              resumableRuns={resumablePipelineRuns}
+              resumingRunId={resumingRunId}
+              onResumeRun={handleResumePipelineRun}
               onDownloadXlsx={async (leadsToExport, contactsToExport, scopesSubset) => {
                 if (!permissions.canDownload) {
                   showToast('Download permission is required to export records.', 'error');
@@ -3205,6 +3709,10 @@ function PortalShell() {
                   })
                 }
                 onStopRun={() => abortRef.current?.abort()}
+                resumableRuns={resumablePipelineRuns}
+                resumingRunId={resumingRunId}
+                onResumeRun={handleResumePipelineRun}
+                onDismissResumableRun={handleDismissResumableRun}
                 onNavigate={handleNavigate}
               />
             ) : (
@@ -3269,6 +3777,9 @@ function PortalShell() {
               onSelectLead={handleSelectLead}
               onEnrichLead={handleEnrichLeadDirect}
               onEnrichPendingLeads={handleEnrichPendingLeads}
+              onStopBatchEnrich={handleStopBatchEnrich}
+              resumableBatchEnrichJobs={resumableBatchEnrichJobs}
+              onResumeBatchEnrich={handleResumeBatchEnrich}
               onDeleteLead={handleDeleteLead}
               onDeleteLeadsBulk={handleDeleteLeadsBulk}
               onReAuditAndEnrichLeads={handleReAuditAndEnrichLeads}

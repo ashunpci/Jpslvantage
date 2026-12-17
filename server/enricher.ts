@@ -37,6 +37,13 @@ import {
 } from './crawler.ts';
 import { normalizeDomain } from './domain.ts';
 import {
+  cleanEmailCandidate,
+  isGenericDeskEmail,
+  isLikelyBounceOrNoiseEmail,
+  verifyAndRankLeadEmails,
+  type VerifiedEmailRecord,
+} from './emailVerifier.ts';
+import {
   classifyForumSourceLabel,
   lookupLinkedInProfilesForPeople,
   matchPersonalLinkedInUrlForName,
@@ -655,73 +662,87 @@ function classifyContactEmail(params: {
   domain: string;
   scrapedEmails: string[];
   mxValid: boolean;
+  verifiedEmailMap?: Map<string, VerifiedEmailRecord>;
 }): { email: string; confidence: EmailConfidence } {
   const domain = normalizeDomain(params.domain);
-  const scrapedSet = new Set(params.scrapedEmails.map((e) => e.toLowerCase()));
-  const observed = (params.observedEmail || '').trim().toLowerCase();
+  const scrapedSet = new Set(
+    params.scrapedEmails.map((e) => cleanEmailCandidate(e)).filter(Boolean),
+  );
+  const observed = cleanEmailCandidate(params.observedEmail || '');
 
   let best: { email: string; confidence: EmailConfidence } = {
     email: '',
     confidence: params.mxValid ? 'no_match' : 'no_mx',
   };
 
-  if (observed && observed.includes('@')) {
-    let obsConf: EmailConfidence;
-    if (!params.mxValid && observed.endsWith(`@${domain}`)) {
-      obsConf = 'no_mx';
-    } else if (params.observedStatus === 'accept_all') {
-      // Hard rule: never upgrade catch-all (accept_all) to verified
-      obsConf = 'accept_all';
-    } else if (
-      (scrapedSet.has(observed) || params.observedStatus === 'verified') &&
-      params.mxValid
-    ) {
-      obsConf = 'verified';
-    } else {
-      obsConf = 'unverified';
+  if (observed && observed.includes('@') && !isLikelyBounceOrNoiseEmail(observed)) {
+    const verifiedEntry = params.verifiedEmailMap?.get(observed);
+    // When full email verification ran, reject addresses dropped for no_mx / SMTP 550 / ungrounded AI
+    if (!params.verifiedEmailMap || verifiedEntry) {
+      let obsConf: EmailConfidence;
+      if (verifiedEntry) {
+        obsConf =
+          params.observedStatus === 'accept_all'
+            ? 'accept_all'
+            : verifiedEntry.confidence;
+      } else if (!params.mxValid && observed.endsWith(`@${domain}`)) {
+        obsConf = 'no_mx';
+      } else if (params.observedStatus === 'accept_all') {
+        obsConf = 'accept_all';
+      } else if (
+        (scrapedSet.has(observed) || params.observedStatus === 'verified') &&
+        params.mxValid
+      ) {
+        obsConf = 'verified';
+      } else {
+        obsConf = 'unverified';
+      }
+      best = pickStrongerEmailEvidence(best, { email: observed, confidence: obsConf });
     }
-    best = pickStrongerEmailEvidence(best, { email: observed, confidence: obsConf });
   }
 
   const patterns = generateEmailPatterns(params.fullName, domain);
-  // Check if any known pattern matches a real scraped email on the company website
+  // Match person name patterns ONLY against genuinely observed/verified emails (never invent guessed emails!)
   const matchedScraped = patterns.find((p) => scrapedSet.has(p));
   if (matchedScraped) {
+    const verifiedMatch = params.verifiedEmailMap?.get(matchedScraped);
     best = pickStrongerEmailEvidence(best, {
       email: matchedScraped,
-      confidence: params.mxValid ? 'verified' : 'no_mx',
+      confidence: verifiedMatch
+        ? verifiedMatch.confidence
+        : params.mxValid
+          ? 'verified'
+          : 'no_mx',
     });
     return best;
   }
 
-  // Also check prefix match on scraped emails (e.g. rohan@domain)
+  // Also check prefix match on genuinely observed emails (e.g. rohan@domain)
   const firstName = params.fullName
     .toLowerCase()
     .replace(/[^a-z\s]/g, ' ')
     .trim()
     .split(/\s+/)[0];
   if (firstName && domain) {
-    const prefixMatched = params.scrapedEmails.find(
-      (e) =>
-        e.toLowerCase().endsWith(`@${domain}`) &&
-        (e.toLowerCase().startsWith(`${firstName}@`) ||
-          e.toLowerCase().startsWith(`${firstName}.`)),
-    );
+    const prefixMatched = params.scrapedEmails
+      .map((e) => cleanEmailCandidate(e))
+      .find(
+        (e) =>
+          e.endsWith(`@${domain}`) &&
+          (e.startsWith(`${firstName}@`) || e.startsWith(`${firstName}.`)),
+      );
     if (prefixMatched) {
+      const verifiedMatch = params.verifiedEmailMap?.get(prefixMatched);
       best = pickStrongerEmailEvidence(best, {
-        email: prefixMatched.toLowerCase(),
-        confidence: params.mxValid ? 'verified' : 'no_mx',
+        email: prefixMatched,
+        confidence: verifiedMatch
+          ? verifiedMatch.confidence
+          : params.mxValid
+            ? 'verified'
+            : 'no_mx',
       });
       return best;
     }
-  }
-
-  // Fallback to offline pattern inference — strictly unverified (never verified)
-  if (!best.email && patterns.length > 0) {
-    best = pickStrongerEmailEvidence(best, {
-      email: patterns[0],
-      confidence: params.mxValid ? 'unverified' : 'no_mx',
-    });
   }
 
   return best;
@@ -1047,15 +1068,33 @@ export function ensureMinimumQualifiedContacts(params: {
   googleBusinessUrl?: string;
   googleBusinessInfo?: string;
   contactPageUrl?: string;
+  verifiedEmailMap?: Map<string, VerifiedEmailRecord>;
 }): EnrichmentContactDraft[] {
   const domain = normalizeDomain(params.domain);
-  const bestEmail = params.companyEmails[0] || '';
+  const cleanCompanyEmails = params.companyEmails
+    .map((e) => cleanEmailCandidate(e))
+    .filter((e) => e && !isLikelyBounceOrNoiseEmail(e));
+  const bestEmail = cleanCompanyEmails[0] || '';
+  const bestGenericEmail =
+    cleanCompanyEmails.find((e) => isGenericDeskEmail(e)) ||
+    (cleanCompanyEmails.length === 1 ? bestEmail : '');
   const bestPhone = params.companyPhones[0] || '';
   const bestCompanyLinkedin = (params.linkedinCompanyUrl || '').trim();
   const bestGoogleBiz = (params.googleBusinessUrl || '').trim();
   const contactPageUrl = (params.contactPageUrl || (domain ? `https://${domain}/contact` : '')).trim();
   const profilePool = params.linkedinProfileUrls || [];
   const linkedinPeoplePool = params.linkedinPeople || [];
+
+  const resolveTruthfulConfidence = (
+    email: string,
+    fallback: EmailConfidence,
+  ): EmailConfidence => {
+    const clean = cleanEmailCandidate(email);
+    if (!clean) return params.mxValid ? 'no_match' : 'no_mx';
+    const verified = params.verifiedEmailMap?.get(clean);
+    if (verified) return verified.confidence;
+    return fallback;
+  };
 
   const channelSummaryParts: string[] = [];
   if (contactPageUrl) channelSummaryParts.push(`Contact Us: ${contactPageUrl}`);
@@ -1066,7 +1105,7 @@ export function ensureMinimumQualifiedContacts(params: {
   }
   const channelSummary = channelSummaryParts.join(' · ');
 
-  // Enrich existing contacts with name-matched personal LinkedIn /in/ ID, missing phone, or fallback channel
+  // Enrich existing contacts with name-matched personal LinkedIn /in/ ID, missing phone, or verified generic inbox fallback
   const contacts: EnrichmentContactDraft[] = params.existingContacts.map((c) => {
     const existingNormLi = normalizeLinkedInUrl(c.linkedinUrl);
     const matchedPersonalLi = isPersonalLinkedInUrl(existingNormLi)
@@ -1078,7 +1117,22 @@ export function ensureMinimumQualifiedContacts(params: {
       bestCompanyLinkedin ||
       bestGoogleBiz ||
       contactPageUrl;
-    const email = c.email || bestEmail;
+
+    const cleanOwnEmail = cleanEmailCandidate(c.email);
+    const ownValid =
+      cleanOwnEmail &&
+      !isLikelyBounceOrNoiseEmail(cleanOwnEmail) &&
+      (!params.verifiedEmailMap || params.verifiedEmailMap.has(cleanOwnEmail));
+
+    const email = ownValid ? cleanOwnEmail : bestGenericEmail;
+    const emailConfidence: EmailConfidence = ownValid
+      ? resolveTruthfulConfidence(cleanOwnEmail, c.emailConfidence)
+      : email
+        ? resolveTruthfulConfidence(email, params.mxValid ? 'accept_all' : 'unverified')
+        : params.mxValid
+          ? 'no_match'
+          : 'no_mx';
+
     const phone = c.phone || bestPhone;
     const handle = extractLinkedInHandle(li);
     const baseNote = c.sourceNote || 'Contact Us & public enrichment';
@@ -1094,13 +1148,14 @@ export function ensureMinimumQualifiedContacts(params: {
     return {
       ...c,
       email: email.slice(0, 190),
+      emailConfidence,
       phone: phone.slice(0, 55),
       linkedinUrl: li.slice(0, 480),
       sourceNote: enrichedNote.slice(0, 280),
     };
   });
 
-  // If no strict C-suite/director matched, try any named contact found on Contact Us / Team pages, LinkedIn, or AI
+  // If no strict C-suite/director matched, try any named contact found on Contact Us / Team pages, LinkedIn, or API
   if (contacts.length === 0 && params.fallbackPeople && params.fallbackPeople.length > 0) {
     const seen = new Set<string>();
     for (const person of params.fallbackPeople) {
@@ -1111,13 +1166,23 @@ export function ensureMinimumQualifiedContacts(params: {
       seen.add(key);
 
       const rawTitle = String(person.rawTitle || 'Business Contact').trim();
-      const { email, confidence } = classifyContactEmail({
+      const classified = classifyContactEmail({
         fullName,
-        observedEmail: person.email || bestEmail,
+        observedEmail: person.email,
         domain,
-        scrapedEmails: params.companyEmails,
+        scrapedEmails: cleanCompanyEmails,
         mxValid: params.mxValid,
+        verifiedEmailMap: params.verifiedEmailMap,
       });
+      const assignedEmail = classified.email || bestGenericEmail || '';
+      const assignedConfidence: EmailConfidence = classified.email
+        ? classified.confidence
+        : assignedEmail
+          ? resolveTruthfulConfidence(assignedEmail, params.mxValid ? 'accept_all' : 'unverified')
+          : params.mxValid
+            ? 'no_match'
+            : 'no_mx';
+
       const phone = normalizePhoneCandidate(String(person.phone || '')) || bestPhone || '';
       const existingNormLi = normalizeLinkedInUrl(String(person.linkedinUrl || ''));
       const matchedPersonalLi = isPersonalLinkedInUrl(existingNormLi)
@@ -1143,9 +1208,9 @@ export function ensureMinimumQualifiedContacts(params: {
         rawTitle: rawTitle.slice(0, 150),
         normalizedRole: filterTargetRole(rawTitle) || 'Business Contact',
         din: String(person.din || '').trim().slice(0, 32),
-        email: (email || bestEmail).slice(0, 190),
+        email: assignedEmail.slice(0, 190),
         phone: phone.slice(0, 55),
-        emailConfidence: bestEmail && email === bestEmail && params.mxValid ? 'verified' : confidence,
+        emailConfidence: assignedConfidence,
         mxValid: params.mxValid,
         linkedinUrl: linkedinUrl.slice(0, 480),
         sourceNote: finalNote.slice(0, 280),
@@ -1155,23 +1220,24 @@ export function ensureMinimumQualifiedContacts(params: {
     }
   }
 
-  // Final safety floor: ALWAYS ensure at least 1 actionable contact entry for a qualified lead
+  // Final safety floor: ensure at least 1 contact entry using ONLY verified/published channels (NEVER fabricate contact@domain)
   if (contacts.length === 0) {
-    const fallbackEmail = bestEmail || (params.mxValid && domain ? `contact@${domain}` : '');
-    const emailConfidence: EmailConfidence = bestEmail
-      ? params.mxValid
-        ? 'verified'
-        : 'unverified'
-      : fallbackEmail
-        ? 'unverified'
-        : params.mxValid
-          ? 'no_match'
-          : 'no_mx';
+    const fallbackEmail = bestEmail || '';
+    const emailConfidence: EmailConfidence = fallbackEmail
+      ? resolveTruthfulConfidence(fallbackEmail, params.mxValid ? 'verified' : 'unverified')
+      : params.mxValid
+        ? 'no_match'
+        : 'no_mx';
 
     const primaryChannelLink = bestCompanyLinkedin || bestGoogleBiz || contactPageUrl;
     const notes: string[] = [];
-    if (bestEmail) notes.push('Email from Contact Us / public directory');
-    else if (fallbackEmail) notes.push('Standard domain contact inbox (MX active)');
+    if (fallbackEmail) {
+      notes.push(
+        params.verifiedEmailMap?.get(fallbackEmail)?.reason || 'Email from Contact Us / public directory',
+      );
+    } else {
+      notes.push('No published email found — reach via Contact Us / LinkedIn / phone');
+    }
     if (bestPhone) notes.push('Phone from Contact Us / Google Business');
     if (bestCompanyLinkedin) notes.push('LinkedIn page');
     if (bestGoogleBiz) notes.push('Google Business Profile');
@@ -1662,9 +1728,17 @@ OUTPUT (strict JSON only, no prose):
     registryStatutory: forumData,
   });
 
-  // Merge verified emails, phones, LinkedIn, and Google Business links from Contact Us + Forums + MCA + AI
-  const aiEmails = Array.isArray(parsed.companyEmails)
+  // Merge, verify (MX per domain + SMTP probe + catch-all), filter & rank all candidate emails
+  const aiCompanyEmails = Array.isArray(parsed.companyEmails)
     ? extractEmails(parsed.companyEmails.join(' '))
+    : [];
+  const aiLeaderEmails = Array.isArray(parsed.directorsAndLeaders)
+    ? extractEmails(
+        parsed.directorsAndLeaders
+          .map((d) => String(d?.email || ''))
+          .filter(Boolean)
+          .join(' '),
+      )
     : [];
   const aiPhones = Array.isArray(parsed.companyPhones)
     ? extractPhones(parsed.companyPhones.join(' '))
@@ -1676,13 +1750,34 @@ OUTPUT (strict JSON only, no prose):
     `${parsed.googleBusinessInfo || ''} ${(result.groundingUrls || []).join(' ')}`,
   );
 
-  const companyEmails = Array.from(
-    new Set([
-      ...scrapedEmails,
-      ...aiEmails,
-      ...(mcaReport.mca_email ? [mcaReport.mca_email] : []),
-    ]),
-  ).slice(0, 25);
+  const emailVerification = await verifyAndRankLeadEmails({
+    leadDomain: domain,
+    siteMailtoEmails: contactUsData.mailtoEmails || [],
+    siteTextEmails: [...contactUsData.emails, ...siteEmails],
+    tinyFishEmails: tinyFishData?.emails || [],
+    waybackEmails: waybackSignals?.emails || [],
+    forumEmails: forumData.emails,
+    aiEmails: [...aiCompanyEmails, ...aiLeaderEmails],
+    hasSearchGrounding:
+      Boolean(params.enableSearchGrounding) &&
+      Array.isArray(result.groundingUrls) &&
+      result.groundingUrls.length > 0,
+    hunterEmails: hunterData.people
+      .filter((p) => p.email)
+      .map((p) => ({
+        email: p.email!,
+        status: (hunterData.acceptAll ? 'accept_all' : p.emailStatus || 'unverified') as EmailConfidence,
+      })),
+    getLeadsEmails: getLeadsPeople
+      .filter((p) => p.email)
+      .map((p) => ({
+        email: p.email!,
+        status: (p.emailStatus || 'unverified') as EmailConfidence,
+      })),
+    mcaEmail: mcaReport.mca_email,
+  });
+
+  const companyEmails = emailVerification.companyEmails;
   const companyPhones = Array.from(new Set([...scrapedPhones, ...aiPhones])).slice(0, 20);
   const companyLinkedinUrl =
     discoveredLinkedinCompanyUrls[0] || aiLinkedin.companyUrls[0] || '';
@@ -1851,6 +1946,7 @@ OUTPUT (strict JSON only, no prose):
       domain,
       scrapedEmails: companyEmails,
       mxValid: params.mxValid,
+      verifiedEmailMap: emailVerification.byEmail,
     });
 
     const directPhone = normalizePhoneCandidate(String(person.phone || '')) || '';
@@ -1923,7 +2019,11 @@ OUTPUT (strict JSON only, no prose):
         if (found?.linkedinUrl) {
           contact.linkedinUrl = found.linkedinUrl.slice(0, 480);
           if (!contact.email && found.email) {
-            contact.email = found.email.slice(0, 190);
+            const cleanFoundEmail = cleanEmailCandidate(found.email);
+            if (cleanFoundEmail && emailVerification.byEmail.has(cleanFoundEmail)) {
+              contact.email = cleanFoundEmail.slice(0, 190);
+              contact.emailConfidence = emailVerification.byEmail.get(cleanFoundEmail)!.confidence;
+            }
           }
           if (!contact.phone && found.phone) {
             contact.phone = found.phone.slice(0, 55);
@@ -1947,6 +2047,7 @@ OUTPUT (strict JSON only, no prose):
     googleBusinessUrl,
     googleBusinessInfo: parsed.googleBusinessInfo,
     contactPageUrl: contactUsData.contactPageUrl || tinyFishData?.contactPageUrl,
+    verifiedEmailMap: emailVerification.byEmail,
   });
 
   const formattedPaidUp = formatInrAmount(

@@ -10,12 +10,14 @@ import {
   MessageSquarePlus,
   Play,
   Plus,
+  RotateCcw,
   SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { formatShortDateTime } from '../lib/firestoreStore.ts';
+import type { ResumablePipelineRunInfo } from '../lib/pipelineRunner.ts';
 import { apiFetchJson } from '../lib/safeJson.ts';
 import { ALL_BUILTIN_SOURCE_IDS, BUILTIN_DISCOVERY_SOURCES } from '../shared/catalog.ts';
 import { inferDefaultLifecycleStage, LEAD_LIFECYCLE_STAGES } from '../shared/mcpCatalog.ts';
@@ -60,6 +62,9 @@ interface HomeViewProps {
   onRefreshAiHealth: () => void;
   onNavigate: (tab: NavTab, patch?: Partial<Omit<UrlFilterState, 'tab'>>) => void;
   onRunScope: (scope: HarvestScopeRecord) => void;
+  resumableRuns?: ResumablePipelineRunInfo[];
+  resumingRunId?: string | null;
+  onResumeRun?: (run: ResumablePipelineRunInfo) => void;
   onDownloadXlsx?: (
     leadsToExport: LeadMasterRecord[],
     contactsToExport: LeadContactRecord[],
@@ -97,6 +102,9 @@ export function HomeView({
   roleLabel = '',
   onNavigate,
   onRunScope,
+  resumableRuns = [],
+  resumingRunId = null,
+  onResumeRun,
   onDownloadXlsx,
   onApplyScopeRemarksPlan,
 }: HomeViewProps) {
@@ -191,6 +199,21 @@ export function HomeView({
     (activeScope && checkCanRun(activeScope.scopeId) ? activeScope : null) ||
     runnableTargetScopes[0] ||
     null;
+
+  const primaryResumableRun = useMemo(() => {
+    if (!resumableRuns || resumableRuns.length === 0) return null;
+    const scopedResumable = resumableRuns.filter(
+      (r) => targetScopeIds.has(r.scopeId) && checkCanRun(r.scopeId),
+    );
+    if (scopedResumable.length === 0) return null;
+    if (primaryRunnableScope) {
+      const matchPrimary = scopedResumable.find(
+        (r) => r.scopeId === primaryRunnableScope.scopeId,
+      );
+      if (matchPrimary) return matchPrimary;
+    }
+    return scopedResumable[0] || null;
+  }, [resumableRuns, targetScopeIds, primaryRunnableScope, canRunScope, canRun, isAdmin, permittedScopeIds]);
 
   // Datasets filtered to current view (All Accessible Scopes or focused single scope)
   const scopedLeads = useMemo(
@@ -568,10 +591,29 @@ export function HomeView({
                 ))}
               </select>
 
+              {!isPipelineRunning && primaryResumableRun && onResumeRun && (
+                <button
+                  type="button"
+                  disabled={Boolean(resumingRunId)}
+                  onClick={() => onResumeRun(primaryResumableRun)}
+                  title={`Resume paused run from saved checkpoint (${primaryResumableRun.processedCount}/${primaryResumableRun.totalCount || '?'})`}
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#D97706] text-white rounded-md hover:bg-[#B45309] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {resumingRunId === primaryResumableRun.runId ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  )}
+                  {resumingRunId === primaryResumableRun.runId
+                    ? 'Resuming...'
+                    : `Resume (${primaryResumableRun.processedCount}/${primaryResumableRun.totalCount || '?'})`}
+                </button>
+              )}
+
               {primaryRunnableScope && (
                 <button
                   type="button"
-                  disabled={isPipelineRunning}
+                  disabled={isPipelineRunning || Boolean(resumingRunId)}
                   onClick={() => onRunScope(primaryRunnableScope)}
                   className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-semibold bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >

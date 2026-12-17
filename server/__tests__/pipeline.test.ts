@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { BackgroundJobManager } from '../backgroundJobs.ts';
 import {
   ALL_BUILTIN_SOURCE_IDS,
   BUILTIN_DISCOVERY_SOURCES,
@@ -129,6 +133,10 @@ import {
   pickStrongerEmailEvidence,
   resolveTargetRoleForScope,
 } from '../enricher.ts';
+import {
+  isLikelyBounceOrNoiseEmail,
+  verifyAndRankLeadEmails,
+} from '../emailVerifier.ts';
 import ExcelJS from 'exceljs';
 import { buildCompanyContactRows } from '../../src/shared/companyContacts.ts';
 import { assignDeterministicTier, preScreenLeadDeterministic } from '../evaluator.ts';
@@ -3175,7 +3183,8 @@ test('discoverCandidates isolates broken mandatory sources and respects skipGapF
 
 test('buildSanitizedRunAuditEntryPayload enforces firestore.rules schema bounds, valid IDs, enums, and surrogate-safe clamping', () => {
   const emojiBurst = '🚀'.repeat(600); // 1200 UTF-16 code units, 600 Unicode code points
-  const longText = `${'a'.repeat(999)}🚀${'b'.repeat(200)}`;
+  const boundaryFit = `${'a'.repeat(998)}🚀${'b'.repeat(200)}`; // 1000 UTF-16 units ends right after 🚀
+  const boundarySplit = `${'a'.repeat(999)}🚀${'b'.repeat(200)}`; // 1000th unit would split 🚀
   const payload = buildSanitizedRunAuditEntryPayload(
     {
       ownerId: 'stale_uid',
@@ -3188,7 +3197,7 @@ test('buildSanitizedRunAuditEntryPayload enforces firestore.rules schema bounds,
       domain: 'd'.repeat(300),
       companyName: 'C'.repeat(300),
       badge: 'B'.repeat(120),
-      summary: longText,
+      summary: boundaryFit,
       errorReason: emojiBurst.repeat(3),
       metricsText: 'M'.repeat(800),
       usedFallback: false,
@@ -3205,17 +3214,19 @@ test('buildSanitizedRunAuditEntryPayload enforces firestore.rules schema bounds,
   assert.equal(payload.ownerId, 'hrWFcHH1qVXW4QvzAVoluPPqfun1');
   assert.equal(payload.sheetCategory, 'runOverview');
   assert.equal(payload.outcome, 'FAILED');
-  assert.ok(Array.from(payload.phase).length <= 60);
-  assert.ok(Array.from(payload.leadId).length <= 128);
-  assert.ok(Array.from(payload.domain).length <= 255);
-  assert.ok(Array.from(payload.companyName).length <= 240);
-  assert.ok(Array.from(payload.badge).length <= 80);
-  assert.equal(Array.from(payload.summary).length, 1000);
-  // Ensure the 1000th character is the intact 🚀 emoji rather than an unpaired high surrogate
+  assert.ok(payload.phase.length <= 60);
+  assert.ok(payload.leadId.length <= 128);
+  assert.ok(payload.domain.length <= 255);
+  assert.ok(payload.companyName.length <= 240);
+  assert.ok(payload.badge.length <= 80);
+  assert.equal(payload.summary.length, 1000);
+  // Ensure the 1000th UTF-16 slot keeps the intact 🚀 emoji rather than an unpaired surrogate
   assert.ok(payload.summary.endsWith('🚀'));
-  assert.equal(Array.from(payload.errorReason).length, 1000);
-  assert.ok(Array.from(payload.metricsText).length <= 600);
-  assert.ok(Array.from(payload.activeModel).length <= 120);
+  assert.equal(clampUnicodeStr(boundarySplit, 1000), 'a'.repeat(999));
+  assert.equal(payload.errorReason.length, 1000);
+  assert.equal(Array.from(payload.errorReason).length, 500);
+  assert.ok(payload.metricsText.length <= 600);
+  assert.ok(payload.activeModel.length <= 120);
   assert.equal(clampUnicodeStr('  hello  ', 10), 'hello');
 });
 
@@ -3716,6 +3727,765 @@ test('normalizeScopeBlueprint hydrates catalog MCP suggestions, blocks unsafe cu
     ),
   );
 });
+
+test('Anti-bounce email hygiene drops placeholders, third-party SaaS/directory traps, ungrounded AI guesses, no-MX domains, and never fabricates contact@ or first.last@', async () => {
+  // 1. High-bounce / placeholder / SaaS platform emails stripped by extractEmails & isLikelyBounceOrNoiseEmail
+  assert.equal(isLikelyBounceOrNoiseEmail('john.doe@acmedigital.in'), true);
+  assert.equal(isLikelyBounceOrNoiseEmail('test@acmedigital.in'), true);
+  assert.equal(isLikelyBounceOrNoiseEmail('123@users.noreply.github.com'), true);
+  assert.equal(isLikelyBounceOrNoiseEmail('support@tofler.in'), true);
+  assert.equal(isLikelyBounceOrNoiseEmail('temp@mailinator.com'), true);
+  assert.equal(isLikelyBounceOrNoiseEmail('rohan@acmedigital.in'), false);
+
+  const cleaned = extractEmails(
+    'Reach rohan@acmedigital.in or hello@acmedigital.in. Ignore test@acmedigital.in, support@shopify.com, noreply@acmedigital.in, john.doe@acmedigital.in, dev@sentry.io',
+  );
+  assert.deepEqual(cleaned, ['rohan@acmedigital.in', 'hello@acmedigital.in']);
+
+  // 2. verifyAndRankLeadEmails rejects ungrounded AI guesses, off-domain forum snippets, and dead-MX email domains
+  const verified = await verifyAndRankLeadEmails({
+    leadDomain: 'acmedigital.in',
+    siteMailtoEmails: ['rohan@acmedigital.in'],
+    siteTextEmails: ['privacy@acmedigital.in', 'hello@acmedigital.in'],
+    forumEmails: ['info@unrelatedagency.com', 'founders@acmedigital.in'],
+    waybackEmails: ['oldemployee@acmedigital.in'],
+    aiEmails: ['ceo@acmedigital.in', 'rohan.kulkarni@acmedigital.in'], // ungrounded AI guesses
+    hasSearchGrounding: false,
+    mcaEmail: 'ca.firm@deadmxdomain.in',
+    skipSmtpProbe: true,
+    mxLookup: async (dom: string) => {
+      if (dom === 'deadmxdomain.in') return { mxValid: false, mxHosts: [] };
+      return { mxValid: true, mxHosts: ['aspmx.l.google.com'] };
+    },
+  });
+
+  // Ungrounded AI emails and off-domain/dead-MX emails must not survive
+  assert.ok(!verified.companyEmails.includes('ceo@acmedigital.in'));
+  assert.ok(!verified.companyEmails.includes('rohan.kulkarni@acmedigital.in'));
+  assert.ok(!verified.companyEmails.includes('info@unrelatedagency.com'));
+  assert.ok(!verified.companyEmails.includes('ca.firm@deadmxdomain.in'));
+
+  // Official site mailto: / domain emails outrank compliance & wayback archives
+  assert.equal(verified.companyEmails[0], 'rohan@acmedigital.in');
+  assert.equal(verified.byEmail.get('rohan@acmedigital.in')?.confidence, 'verified');
+  assert.equal(verified.byEmail.get('founders@acmedigital.in')?.confidence, 'unverified');
+  assert.equal(verified.byEmail.get('oldemployee@acmedigital.in')?.confidence, 'unverified');
+
+  // 3. ensureMinimumQualifiedContacts NEVER fabricates contact@domain or first.last@domain when no email was observed
+  const noEmailContacts = ensureMinimumQualifiedContacts({
+    companyName: 'Zero Email Corp',
+    domain: 'zeroemailcorp.in',
+    mxValid: true,
+    existingContacts: [],
+    fallbackPeople: [
+      {
+        fullName: 'Ananya Verma',
+        rawTitle: 'Chief Financial Officer',
+        phone: '+91 98201 55667',
+        linkedinUrl: 'https://www.linkedin.com/in/ananya-verma-cfo',
+      },
+    ],
+    companyEmails: [],
+    companyPhones: ['+91 98201 55667'],
+    contactPageUrl: 'https://zeroemailcorp.in/contact-us',
+  });
+  assert.equal(noEmailContacts.length, 1);
+  assert.equal(noEmailContacts[0].email, '');
+  assert.equal(noEmailContacts[0].emailConfidence, 'no_match');
+  assert.equal(noEmailContacts[0].phone, '+91 98201 55667');
+
+  const noEmailDesk = ensureMinimumQualifiedContacts({
+    companyName: 'Form Only Labs',
+    domain: 'formonlylabs.in',
+    mxValid: true,
+    existingContacts: [],
+    fallbackPeople: [],
+    companyEmails: [],
+    companyPhones: [],
+    contactPageUrl: 'https://formonlylabs.in/contact',
+  });
+  assert.equal(noEmailDesk.length, 1);
+  assert.equal(noEmailDesk[0].email, '');
+  assert.equal(noEmailDesk[0].emailConfidence, 'no_match');
+});
+
+const makeTestScope = (overrides: Partial<HarvestScopeRecord> = {}): HarvestScopeRecord => ({
+  scopeId: 'scope_test_bg',
+  ownerId: 'user_1',
+  name: 'BG Test Scope',
+  status: 'active',
+  aiMode: 'lite_hybrid',
+  templateKey: 'custom',
+  targetDomain: 'B2B SaaS',
+  entityLabel: 'Company',
+  defaultPurposeCode: 'P0802',
+  evaluatorPromptContext: 'Indian B2B SaaS',
+  description: 'Test background resume',
+  maxLeadsPerRun: 25,
+  dailyEmailTarget: 50,
+  concurrency: 1,
+  enabledSources: [],
+  enableSearchGrounding: false,
+  autoEnrichTier1And2: true,
+  ...overrides,
+});
+
+const makeTestEnrichment = (domain: string, companyName: string) => ({
+  legalName: `${companyName} Pvt Ltd`,
+  cin: 'U72900KA2020PTC123456',
+  entityType: 'Pvt Ltd' as const,
+  llpin: '',
+  gstin: '',
+  pan: '',
+  rocState: 'Karnataka',
+  incorporationDate: '2020-01-15',
+  paidUpCapital: '₹5,00,000',
+  companyStatus: 'Active',
+  companyClass: 'Private',
+  authorisedCapitalInr: 1000000,
+  paidUpCapitalInr: 500000,
+  registeredAddress: 'Bengaluru, Karnataka',
+  state: 'Karnataka',
+  nicCode: '62013',
+  industry: 'Software',
+  mcaEmail: `compliance@${domain}`,
+  mcaConfidence: 'HIGH' as const,
+  statusFlagged: false,
+  legalNameSourceUrl: `https://${domain}/terms`,
+  cinSourceUrl: `https://${domain}/terms`,
+  mcaNotes: 'Verified',
+  mcaReport: {
+    lead_name: companyName,
+    website: `https://${domain}`,
+    legal_name: `${companyName} Pvt Ltd`,
+    entity_type: 'Pvt Ltd' as const,
+    cin: 'U72900KA2020PTC123456',
+    llpin: '',
+    gstin: '',
+    pan: '',
+    company_status: 'Active',
+    incorporation_date: '2020-01-15',
+    roc: 'RoC-Bangalore',
+    company_class: 'Private',
+    authorised_capital_inr: 1000000,
+    paid_up_capital_inr: 500000,
+    registered_address: 'Bengaluru, Karnataka',
+    state: 'Karnataka',
+    nic_code: '62013',
+    industry: 'Software',
+    mca_email: `compliance@${domain}`,
+    directors: [],
+    confidence: 'HIGH' as const,
+    candidates: [],
+    sources: { legal_name: `https://${domain}/terms`, cin: `https://${domain}/terms` },
+    notes: 'Verified',
+  },
+  annualTurnover: 'INR 10 Cr',
+  turnoverSource: 'Website',
+  companyEmails: [`hello@${domain}`],
+  companyPhones: ['+91 98201 12345'],
+  forumSources: ['Website'],
+  purposeCode: 'P0802',
+  invoiceCountPerMonth: 10,
+  avgInvoiceUsd: 1000,
+  monthlyVolumeUsd: 10000,
+  legacyBankMonthlyCostUsd: 300,
+  jpslMonthlyCostUsd: 100,
+  annualSavingsUsd: 2400,
+  annualSavingsInr: 200000,
+  pitchSummary: 'Qualified B2B prospect',
+  sourceUrls: [`https://${domain}/contact`],
+  contacts: [
+    {
+      fullName: 'Asha Rao',
+      rawTitle: 'CEO',
+      normalizedRole: 'Founder / Co-Founder',
+      din: '',
+      email: `asha@${domain}`,
+      emailConfidence: 'verified' as const,
+      mxValid: true,
+      phone: '+91 98201 12345',
+      linkedinUrl: '',
+      sourceNote: 'Website',
+    },
+  ],
+  modelMeta: {
+    usedFallback: false,
+    primaryModel: 'gemini-3.5-flash-lite',
+    activeProvider: 'gemini' as const,
+    activeModel: 'gemini-3.5-flash-lite',
+    triggerReason: '',
+    keyStatusNotice: '',
+    transparencySummary: 'Mock Model',
+  },
+});
+
+test('BackgroundJobManager pauses during Stage 1 and resumes strictly from remaining source without duplicating completed work', async () => {
+  const jobsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jv-bg-stage1-'));
+  try {
+    const discoverCalls: string[] = [];
+    const crawledDomains: string[] = [];
+    let manager!: BackgroundJobManager;
+
+    const fakeModelMeta = {
+      usedFallback: false,
+      primaryModel: 'gemini-3.5-flash-lite',
+      activeProvider: 'gemini' as const,
+      activeModel: 'gemini-3.5-flash-lite',
+      triggerReason: '',
+      keyStatusNotice: '',
+      transparencySummary: 'Mock Model',
+    };
+
+    const scope = makeTestScope({
+      scopeId: 'scope_test_bg',
+      ownerId: 'user_1',
+      name: 'BG Test Scope',
+    });
+
+    const baseCustomSources: CustomSourceRecord[] = [
+      {
+        sourceId: 'src_1',
+        ownerId: 'user_1',
+        scopeId: 'scope_test_bg',
+        name: 'Custom Source 1',
+        accessPattern: 'JSON_API',
+        endpointUrl: 'https://example.org/s1',
+        jsonArrayPath: '',
+        jsonWebsiteField: '',
+        jsonNameField: '',
+        jsonCityField: '',
+        cssLinkSelector: '',
+        manualListText: '',
+        enabled: true,
+      },
+      {
+        sourceId: 'src_2',
+        ownerId: 'user_1',
+        scopeId: 'scope_test_bg',
+        name: 'Custom Source 2',
+        accessPattern: 'JSON_API',
+        endpointUrl: 'https://example.org/s2',
+        jsonArrayPath: '',
+        jsonWebsiteField: '',
+        jsonNameField: '',
+        jsonCityField: '',
+        cssLinkSelector: '',
+        manualListText: '',
+        enabled: true,
+      },
+      {
+        sourceId: 'src_3',
+        ownerId: 'user_1',
+        scopeId: 'scope_test_bg',
+        name: 'Custom Source 3',
+        accessPattern: 'JSON_API',
+        endpointUrl: 'https://example.org/s3',
+        jsonArrayPath: '',
+        jsonWebsiteField: '',
+        jsonNameField: '',
+        jsonCityField: '',
+        cssLinkSelector: '',
+        manualListText: '',
+        enabled: true,
+      },
+    ];
+
+    let stopPromise: Promise<unknown> | null = null;
+    manager = new BackgroundJobManager({
+      jobsDir,
+      executors: {
+        discover: async (opts) => {
+          const ids = (opts.customSources || []).map((s) => s.sourceId).join(',');
+          discoverCalls.push(ids);
+          if (ids.includes('src_1')) {
+            return {
+              candidates: [
+                {
+                  leadId: generateLeadId('one.in'),
+                  companyName: 'One In',
+                  domain: 'one.in',
+                  city: 'Mumbai',
+                  country: 'India',
+                  sourceId: 'src_1',
+                  sourceName: 'Custom Source 1',
+                  sourceCategory: 'Custom',
+                  sourceUrl: 'https://example.org/s1',
+                  rawCardPayload: '',
+                },
+              ],
+              sourceStats: [
+                {
+                  sourceId: 'src_1',
+                  sourceName: 'Custom Source 1',
+                  accessPattern: 'JSON_API',
+                  outcome: 'WORKED',
+                  discoveredCount: 1,
+                  errorReason: '',
+                },
+              ],
+              excludedSkippedCount: 0,
+              errors: [],
+              mandatorySourcesCount: 1,
+            };
+          }
+          if (ids === 'src_3' && !stopPromise) {
+            stopPromise = manager.stopJob('run_stage1_pause_test');
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return {
+            candidates: [
+              {
+                leadId: generateLeadId('three.in'),
+                companyName: 'Three In',
+                domain: 'three.in',
+                city: 'Pune',
+                country: 'India',
+                sourceId: 'src_3',
+                sourceName: 'Custom Source 3',
+                sourceCategory: 'Custom',
+                sourceUrl: 'https://example.org/s3',
+                rawCardPayload: '',
+              },
+            ],
+            sourceStats: [
+              {
+                sourceId: 'src_3',
+                sourceName: 'Custom Source 3',
+                accessPattern: 'JSON_API',
+                outcome: 'WORKED',
+                discoveredCount: 1,
+                errorReason: '',
+              },
+            ],
+            excludedSkippedCount: 0,
+            errors: [],
+            mandatorySourcesCount: 1,
+          };
+        },
+        discoverCompetitors: async () => ({ candidates: [], sourceStats: [] }),
+        crawl: async (domain) => {
+          crawledDomains.push(domain);
+          return {
+            domain,
+            mxHosts: ['aspmx.l.google.com'],
+            pages: [
+              {
+                url: `https://${domain}/`,
+                subpath: '/',
+                httpStatus: 200,
+                sha256Hash: 'hash',
+                pageTitle: domain,
+                extractedTextClean: 'B2B SaaS India',
+                emails: [`hello@${domain}`],
+                phones: [],
+                currencies: ['INR'],
+                techStack: [],
+                legalMentions: [],
+              },
+            ],
+            mxValid: true,
+            supplementUsed: false,
+            modelMeta: fakeModelMeta,
+          };
+        },
+        evaluate: async (opts) => ({
+          icpSegment: 'ICP-01',
+          isExcluded: false,
+          g1Pass: true,
+          g2Pass: true,
+          g3Pass: true,
+          g4Pass: true,
+          g5Pass: true,
+          g6Pass: true,
+          g7Pass: true,
+          triggeredExclusions: [],
+          matchedSignals: ['S1'],
+          citations: [`https://${opts.domain}/`],
+          evaluationLayer: 'deterministic_prescreen',
+          estimatedTicketUsd: 1000,
+          estimatedHeadcount: 20,
+          isQualified: true,
+          qualificationTier: 'TIER_1_CLEAN',
+          rationale: 'Qualified',
+          modelMeta: fakeModelMeta,
+        }),
+        enrich: async (opts) => makeTestEnrichment(opts.domain, opts.companyName),
+      },
+    });
+
+    const runId = 'run_stage1_pause_test';
+    manager.startJob({
+      runId,
+      ownerId: 'user_1',
+      scope,
+      activeRules: [],
+      customSources: baseCustomSources,
+      mcpConnectors: [],
+      modelPolicy: {
+        defaultSystemModel: 'gemini-3.5-flash-lite',
+        fallbackEnabled: false,
+        fallbackProvider: 'gemini',
+        fallbackModel: 'gemini-4-hydrogen',
+      },
+      triggerMode: 'daily_batch',
+      stageMode: 'full_pipeline',
+    });
+
+    await manager.waitForJobCompletion(runId);
+    if (stopPromise) await stopPromise;
+
+    const pausedSnap = manager.getJobSnapshot(runId);
+    assert.ok(pausedSnap);
+    assert.equal(pausedSnap.job.status, 'aborted');
+    assert.equal(pausedSnap.job.resumable, true);
+    assert.equal(crawledDomains.length, 0, 'Must pause before Stage 2 runs');
+    assert.deepEqual(discoverCalls, ['src_1,src_2', 'src_3']);
+
+    // Resume: must NOT re-run src_1 or src_2, only src_3 (plus downstream Stages 2-4)
+    manager.resumeJob(runId);
+    await manager.waitForJobCompletion(runId);
+
+    const finishedSnap = manager.getJobSnapshot(runId);
+    assert.ok(finishedSnap);
+    assert.equal(finishedSnap.job.status, 'completed');
+    assert.equal(discoverCalls.filter((d) => d === 'src_1,src_2').length, 1, 'Chunk 1 must run only once');
+    assert.ok(crawledDomains.includes('one.in'));
+    assert.ok(crawledDomains.includes('three.in'));
+  } finally {
+    fs.rmSync(jobsDir, { recursive: true, force: true });
+  }
+});
+
+test('BackgroundJobManager pauses mid-lead after Stage 2 and resumes from Stage 3 while skipping completed leads', async () => {
+  const jobsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jv-bg-midlead-'));
+  try {
+    const crawlCounts: Record<string, number> = {};
+    const completedEvaluateCounts: Record<string, number> = {};
+    const enrichCounts: Record<string, number> = {};
+    let manager!: BackgroundJobManager;
+    let triggeredPauseOnBeta = false;
+
+    const fakeModelMeta = {
+      usedFallback: false,
+      primaryModel: 'gemini-3.5-flash-lite',
+      activeProvider: 'gemini' as const,
+      activeModel: 'gemini-3.5-flash-lite',
+      triggerReason: '',
+      keyStatusNotice: '',
+      transparencySummary: 'Mock Model',
+    };
+
+    manager = new BackgroundJobManager({
+      jobsDir,
+      executors: {
+        crawl: async (domain) => {
+          crawlCounts[domain] = (crawlCounts[domain] || 0) + 1;
+          return {
+            domain,
+            mxHosts: ['aspmx.l.google.com'],
+            pages: [
+              {
+                url: `https://${domain}/`,
+                subpath: '/',
+                httpStatus: 200,
+                sha256Hash: 'hash',
+                pageTitle: domain,
+                extractedTextClean: 'Agency India',
+                emails: [`team@${domain}`],
+                phones: [],
+                currencies: ['USD'],
+                techStack: [],
+                legalMentions: [],
+              },
+            ],
+            mxValid: true,
+            supplementUsed: false,
+            modelMeta: fakeModelMeta,
+          };
+        },
+        evaluate: async (opts) => {
+          let wasAbortedAttempt = false;
+          if (opts.domain === 'beta.in' && !triggeredPauseOnBeta) {
+            triggeredPauseOnBeta = true;
+            wasAbortedAttempt = true;
+            void manager.stopJob('run_midlead_pause');
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          if (!wasAbortedAttempt) {
+            completedEvaluateCounts[opts.domain] = (completedEvaluateCounts[opts.domain] || 0) + 1;
+          }
+          return {
+            icpSegment: 'ICP-01',
+            isExcluded: false,
+            g1Pass: true,
+            g2Pass: true,
+            g3Pass: true,
+            g4Pass: true,
+            g5Pass: true,
+            g6Pass: true,
+            g7Pass: true,
+            triggeredExclusions: [],
+            matchedSignals: ['S1'],
+            citations: [`https://${opts.domain}/`],
+            evaluationLayer: 'deterministic_prescreen',
+            estimatedTicketUsd: 1000,
+            estimatedHeadcount: 15,
+            isQualified: true,
+            qualificationTier: 'TIER_1_CLEAN',
+            rationale: 'Qualified',
+            modelMeta: fakeModelMeta,
+          };
+        },
+        enrich: async (opts) => {
+          enrichCounts[opts.domain] = (enrichCounts[opts.domain] || 0) + 1;
+          return makeTestEnrichment(opts.domain, opts.companyName);
+        },
+      },
+    });
+
+    const scope = makeTestScope({
+      scopeId: 'scope_midlead',
+      ownerId: 'user_1',
+      name: 'Mid-Lead Scope',
+    });
+
+    const runId = 'run_midlead_pause';
+    manager.startJob({
+      runId,
+      ownerId: 'user_1',
+      scope,
+      activeRules: [],
+      customSources: [],
+      mcpConnectors: [],
+      modelPolicy: {
+        defaultSystemModel: 'gemini-3.5-flash-lite',
+        fallbackEnabled: false,
+        fallbackProvider: 'gemini',
+        fallbackModel: 'gemini-4-hydrogen',
+      },
+      triggerMode: 'uploaded_stage2',
+      stageMode: 'from_stage_2_to_4',
+      initialItems: [
+        {
+          candidate: {
+            leadId: generateLeadId('alpha.in'),
+            companyName: 'Alpha In',
+            domain: 'alpha.in',
+            city: 'Bengaluru',
+            country: 'India',
+            sourceId: 'upload',
+            sourceName: 'Upload',
+            sourceCategory: 'Upload',
+            sourceUrl: 'https://alpha.in',
+            rawCardPayload: '',
+          },
+        },
+        {
+          candidate: {
+            leadId: generateLeadId('beta.in'),
+            companyName: 'Beta In',
+            domain: 'beta.in',
+            city: 'Delhi',
+            country: 'India',
+            sourceId: 'upload',
+            sourceName: 'Upload',
+            sourceCategory: 'Upload',
+            sourceUrl: 'https://beta.in',
+            rawCardPayload: '',
+          },
+        },
+      ],
+    });
+
+    await manager.waitForJobCompletion(runId);
+
+    const paused = manager.getJobSnapshot(runId);
+    assert.ok(paused);
+    assert.equal(paused.job.status, 'aborted');
+    assert.equal(paused.job.processedCandidates, 1, 'Alpha must already be checkpointed complete');
+    assert.equal(crawlCounts['alpha.in'], 1);
+    assert.equal(crawlCounts['beta.in'], 1);
+    assert.equal(enrichCounts['alpha.in'], 1);
+    assert.equal(enrichCounts['beta.in'] || 0, 0);
+
+    // Resume: must NOT re-crawl alpha or beta, and must run Stage 3 + Stage 4 ONLY for beta
+    manager.resumeJob(runId);
+    await manager.waitForJobCompletion(runId);
+
+    const completed = manager.getJobSnapshot(runId);
+    assert.ok(completed);
+    assert.equal(completed.job.status, 'completed');
+    assert.equal(completed.job.processedCandidates, 2);
+    assert.equal(crawlCounts['alpha.in'], 1, 'Completed alpha.in must never be re-crawled');
+    assert.equal(crawlCounts['beta.in'], 1, 'Beta Stage 2 was already saved and must not re-run');
+    assert.equal(completedEvaluateCounts['alpha.in'], 1, 'Completed alpha.in must never be re-evaluated');
+    assert.equal(completedEvaluateCounts['beta.in'], 1, 'Beta finishes Stage 3 cleanly on resume');
+    assert.equal(enrichCounts['alpha.in'], 1, 'Completed alpha.in must never be re-enriched');
+    assert.equal(enrichCounts['beta.in'], 1, 'Beta finishes Stage 4 cleanly');
+  } finally {
+    fs.rmSync(jobsDir, { recursive: true, force: true });
+  }
+});
+
+test('BackgroundJobManager recovers interrupted jobs on startup reload and never persists secrets to disk', async () => {
+  const jobsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jv-bg-recovery-'));
+  try {
+    let manager1!: BackgroundJobManager;
+    const runId = 'run_secret_recovery';
+    const leadId = generateLeadId('secretcheck.in');
+
+    manager1 = new BackgroundJobManager({
+      jobsDir,
+      executors: {
+        enrich: async (opts) => {
+          await new Promise((r) => setTimeout(r, 40));
+          return makeTestEnrichment(opts.domain, opts.companyName);
+        },
+      },
+    });
+
+    const scope = makeTestScope({
+      scopeId: 'scope_sec',
+      ownerId: 'user_secret',
+      name: 'Secret Test',
+    });
+
+    manager1.startJob(
+      {
+        runId,
+        ownerId: 'user_secret',
+        jobType: 'enrich_pending_batch',
+        scope,
+        activeRules: [],
+        customSources: [],
+        mcpConnectors: [],
+        modelPolicy: {
+          defaultSystemModel: 'gemini-3.5-flash-lite',
+          fallbackEnabled: true,
+          fallbackProvider: 'claude',
+          fallbackModel: 'claude-sonnet-4',
+        },
+        triggerMode: 'stage_run',
+        stageMode: 'stage_4_enrich',
+        initialItems: [
+          {
+            candidate: {
+              leadId,
+              companyName: 'SecretCheck',
+              domain: 'secretcheck.in',
+              city: 'Mumbai',
+              country: 'India',
+              sourceId: 'upload',
+              sourceName: 'Upload',
+              sourceCategory: 'Upload',
+              sourceUrl: 'https://secretcheck.in',
+              rawCardPayload: '',
+            },
+            existingLead: {
+              leadId,
+              ownerId: 'user_secret',
+              scopeId: 'scope_sec',
+              lastRunId: 'prev_run',
+              domain: 'secretcheck.in',
+              companyName: 'SecretCheck',
+              city: 'Mumbai',
+              country: 'India',
+              pipelineStatus: 'AUDITED',
+              qualificationTier: 'TIER_1_CLEAN',
+              icpSegment: 'ICP-01',
+              isExcluded: false,
+              isQualified: true,
+              triggeredExclusions: [],
+              matchedSignalsCount: 1,
+              discoverySourceCount: 1,
+              crawlPagesCount: 1,
+              contactsCount: 0,
+              mxValid: true,
+              estimatedTicketUsd: 1000,
+              estimatedHeadcount: 15,
+              annualSavingsUsd: 0,
+              annualSavingsInr: 0,
+              purposeCode: 'P0802',
+              legalName: '',
+              cin: '',
+              summary: '',
+              usedFallback: false,
+              activeProvider: '',
+              activeModel: '',
+              modelNotice: '',
+            },
+            storedPages: [
+              {
+                url: 'https://secretcheck.in/',
+                subpath: '/',
+                httpStatus: 200,
+                sha256Hash: 'hash',
+                pageTitle: 'SecretCheck',
+                extractedTextClean: 'SaaS India',
+                emails: ['hi@secretcheck.in'],
+                phones: [],
+                currencies: ['INR'],
+                techStack: [],
+                legalMentions: [],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        primaryApiKey: 'AQ.SuperSecretGeminiKey987654',
+        fallbackApiKey: 'sk-ant-api03-SuperSecretClaude1234',
+        enrichmentKeys: { hunter: 'hunter-secret-xyz-111' },
+        mcpAuthTokens: { mcp_1: 'mcp-secret-token-222' },
+      },
+    );
+
+    await manager1.stopJob(runId);
+
+    const diskPath = path.join(jobsDir, `${runId}.json`);
+    assert.ok(fs.existsSync(diskPath));
+    const diskText = fs.readFileSync(diskPath, 'utf8');
+    assert.ok(!diskText.includes('SuperSecretGeminiKey987654'));
+    assert.ok(!diskText.includes('SuperSecretClaude1234'));
+    assert.ok(!diskText.includes('hunter-secret-xyz-111'));
+    assert.ok(!diskText.includes('mcp-secret-token-222'));
+
+    // Simulate abrupt server restart while job was still flagged running
+    const parsed = JSON.parse(diskText);
+    parsed.running = true;
+    parsed.status = 'running';
+    fs.writeFileSync(diskPath, JSON.stringify(parsed), 'utf8');
+
+    const manager2 = new BackgroundJobManager({
+      jobsDir,
+      executors: manager1['executors'],
+    });
+    const recovered = manager2.getJobSnapshot(runId);
+    assert.ok(recovered);
+    assert.equal(recovered.job.running, false);
+    assert.equal(recovered.job.status, 'aborted');
+    assert.equal(recovered.job.resumable, true);
+
+    manager2.resumeJob(runId, { primaryApiKey: 'AQ.RefreshedInRamOnly' });
+    await manager2.waitForJobCompletion(runId);
+    const done = manager2.getJobSnapshot(runId);
+    assert.ok(done);
+    assert.equal(done.job.status, 'completed');
+
+    // ackSync prunes synced deltas once job is finished
+    const maxSeq = Math.max(0, ...done.deltas.map((d) => d.seq));
+    const acked = manager2.ackSync(runId, maxSeq);
+    assert.ok(acked);
+    const afterAck = manager2.getJobSnapshot(runId);
+    assert.equal(afterAck?.deltas.length, 0);
+    assert.equal(manager2.dismissJob(runId), true);
+  } finally {
+    fs.rmSync(jobsDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

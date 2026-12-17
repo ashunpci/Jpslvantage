@@ -523,6 +523,11 @@ export interface PipelineRunRecord {
   fallbackProvider: string;
   fallbackModel: string;
   modelNotice: string;
+  stageMode?: PipelineStageMode;
+  currentPhase?: string;
+  checkpointTotal?: number;
+  checkpointCompleted?: number;
+  pendingLeadIds?: string[];
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -1271,4 +1276,84 @@ export interface DatabaseSyncReport {
   mcpConnectorsCount: number;
   accessGrantsCount: number;
   repairedLeadsCount: number;
+}
+
+export type BackgroundJobType = 'pipeline' | 'enrich_pending_batch';
+
+export type BackgroundSyncDeltaType =
+  | 'upsert_candidate'
+  | 'crawl_result'
+  | 'gate_audit'
+  | 'enrichment_result'
+  | 'mcp_execution'
+  | 'audit_entry';
+
+export interface BackgroundSyncDelta {
+  seq: number;
+  type: BackgroundSyncDeltaType;
+  leadId: string;
+  domain: string;
+  companyName: string;
+  timestamp: string;
+  payload: Record<string, unknown>;
+}
+
+export interface BackgroundJobProgress {
+  runId: string;
+  jobType: BackgroundJobType;
+  scopeId: string;
+  scopeName: string;
+  stageMode: PipelineStageMode;
+  triggerMode: RunTriggerMode;
+  status: RunStatus;
+  running: boolean;
+  phaseLabel: string;
+  currentPhase: string;
+  totalCandidates: number;
+  processedCandidates: number;
+  discoveredCount: number;
+  dedupedCount: number;
+  crawledCount: number;
+  tier1Count: number;
+  tier2Count: number;
+  tier3Count: number;
+  tier4Count: number;
+  enrichedCount: number;
+  contactsFoundCount: number;
+  mcpSyncedCount: number;
+  failedCount: number;
+  usedFallback: boolean;
+  fallbackCount: number;
+  fallbackProvider: string;
+  fallbackModel: string;
+  primaryModel: string;
+  modelNotice: string;
+  currentDomain?: string;
+  pendingLeadIds: string[];
+  completedLeadIds: string[];
+  resumable: boolean;
+  unsyncedDeltasCount: number;
+  lastSyncedSeq: number;
+  latestDeltaSeq: number;
+  updatedAt: string;
+  startedAt: string;
+  logs: Array<{
+    id: string;
+    timestamp: string;
+    phase: string;
+    status: 'info' | 'worked' | 'skipped' | 'failed';
+    domain?: string;
+    message: string;
+  }>;
+}
+
+export interface BackgroundJobSnapshot {
+  ok: boolean;
+  job: BackgroundJobProgress;
+  deltas: BackgroundSyncDelta[];
+}
+
+export interface BackgroundJobsListResponse {
+  ok: boolean;
+  jobs: BackgroundJobProgress[];
 }

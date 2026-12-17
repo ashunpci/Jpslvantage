@@ -16,6 +16,11 @@ import {
   normalizeLinkedInUrl,
 } from './crawler.ts';
 import { normalizeDomain } from './domain.ts';
+import {
+  cleanEmailCandidate,
+  FREE_WEBMAIL_DOMAINS,
+  isLikelyBounceOrNoiseEmail,
+} from './emailVerifier.ts';
 import { safeFetch } from './ssrf.ts';
 
 export interface PublicForumSnippet {
@@ -506,8 +511,10 @@ async function queryGitHubPublicOrgAndPeople(params: {
           const domainMatches = Boolean(params.domain && blogDomain && blogDomain === params.domain);
           if (!nameMatches && !domainMatches) continue;
 
-          if (u.email && u.email.includes('@')) {
-            emails.push(u.email.toLowerCase().trim());
+          const cleanGhEmail = cleanEmailCandidate(u.email || '');
+          const validGhEmail = cleanGhEmail && !isLikelyBounceOrNoiseEmail(cleanGhEmail) ? cleanGhEmail : '';
+          if (validGhEmail) {
+            emails.push(validGhEmail);
           }
           const liExtracted = extractLinkedInUrls(`${u.blog || ''} ${u.bio || ''}`);
           const personalLi = liExtracted.profileUrls[0] || '';
@@ -516,7 +523,7 @@ async function queryGitHubPublicOrgAndPeople(params: {
           people.push({
             fullName: (uName || personName).slice(0, 150),
             rawTitle: (u.bio || u.company || 'GitHub Profile').slice(0, 150),
-            email: (u.email || '').toLowerCase().trim(),
+            email: validGhEmail,
             phone: '',
             linkedinUrl: personalLi,
             linkedinHandle: extractLinkedInHandle(personalLi),
@@ -575,8 +582,9 @@ async function queryGitHubPublicOrgAndPeople(params: {
     if (blogDomain && params.domain && blogDomain !== params.domain) {
       return { emails, linkedinProfileUrls, people, snippets };
     }
-    if (data.email && data.email.includes('@')) {
-      emails.push(data.email.toLowerCase().trim());
+    const cleanOrgEmail = cleanEmailCandidate(data.email || '');
+    if (cleanOrgEmail && !isLikelyBounceOrNoiseEmail(cleanOrgEmail)) {
+      emails.push(cleanOrgEmail);
     }
     const orgLi = extractLinkedInUrls(`${data.blog || ''} ${data.bio || ''} ${data.description || ''}`);
     for (const pUrl of orgLi.profileUrls) linkedinProfileUrls.push(pUrl);
@@ -635,8 +643,11 @@ async function queryGitHubPublicOrgAndPeople(params: {
             const u = settled.value;
             const memberName = (u.name || '').trim();
             if (!memberName || looksLikeBareInstitutionName(memberName)) continue;
-            if (u.email && u.email.includes('@')) {
-              emails.push(u.email.toLowerCase().trim());
+            const cleanMemEmail = cleanEmailCandidate(u.email || '');
+            const validMemEmail =
+              cleanMemEmail && !isLikelyBounceOrNoiseEmail(cleanMemEmail) ? cleanMemEmail : '';
+            if (validMemEmail) {
+              emails.push(validMemEmail);
             }
             const liFound = extractLinkedInUrls(`${u.blog || ''} ${u.bio || ''}`);
             const personalLi = liFound.profileUrls[0] || '';
@@ -645,7 +656,7 @@ async function queryGitHubPublicOrgAndPeople(params: {
             people.push({
               fullName: memberName.slice(0, 150),
               rawTitle: (u.bio || 'Engineering / Technical Leader').slice(0, 150),
-              email: (u.email || '').toLowerCase().trim(),
+              email: validMemEmail,
               phone: '',
               linkedinUrl: personalLi,
               linkedinHandle: extractLinkedInHandle(personalLi),
@@ -858,9 +869,19 @@ export async function scrapePublicForumsForLead(params: {
     .map((s) => `${s.title} ${s.snippet} ${s.url}`)
     .join('\n');
 
-  const emails = Array.from(
+  const rawForumEmails = Array.from(
     new Set([...ghResult.emails, ...extractEmails(combinedText)]),
-  ).slice(0, 20);
+  );
+  const emails = rawForumEmails
+    .filter((em) => {
+      if (isLikelyBounceOrNoiseEmail(em)) return false;
+      const eRoot = normalizeDomain(em);
+      if (!domain) return true;
+      if (eRoot === domain) return true;
+      if (isPersonOnly && FREE_WEBMAIL_DOMAINS.has(eRoot)) return true;
+      return false;
+    })
+    .slice(0, 20);
 
   const phones = extractPhones(combinedText).slice(0, 15);
   const { companyUrls: linkedinCompanyUrls, profileUrls: extractedProfileUrls } =

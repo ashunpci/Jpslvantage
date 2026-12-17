@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import dns from 'node:dns/promises';
 import * as cheerio from 'cheerio';
 import type {
   CrawledPageData,
@@ -8,6 +7,12 @@ import type {
   ModelPolicyConfig,
 } from '../src/shared/types.ts';
 import { normalizeDomain } from './domain.ts';
+import {
+  cleanEmailCandidate,
+  isLikelyBounceOrNoiseEmail,
+  resolveMxSafe,
+  resolveMxWithGoogleDoh,
+} from './emailVerifier.ts';
 import { generateWithModelPolicy } from './gemini.ts';
 import { readResponseTextBounded, safeFetch } from './ssrf.ts';
 
@@ -47,29 +52,11 @@ function extractCurrencies(text: string): string[] {
 }
 
 export function extractEmails(text: string): string[] {
-  const matches = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+  const matches = String(text || '').match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24}/g) || [];
   const unique = new Set<string>();
   for (const m of matches) {
-    const clean = m.toLowerCase().trim().replace(/^[.,;:'"]+|[.,;:'"]+$/g, '');
-    if (
-      !clean ||
-      clean.length > 140 ||
-      clean.endsWith('.png') ||
-      clean.endsWith('.jpg') ||
-      clean.endsWith('.jpeg') ||
-      clean.endsWith('.gif') ||
-      clean.endsWith('.svg') ||
-      clean.endsWith('.webp') ||
-      clean.endsWith('.css') ||
-      clean.endsWith('.js') ||
-      clean.includes('example.com') ||
-      clean.includes('yourdomain.com') ||
-      clean.includes('sentry.io') ||
-      clean.includes('wixpress.com') ||
-      clean.includes('cloudflare.com') ||
-      clean.startsWith('noreply@') ||
-      clean.startsWith('no-reply@')
-    ) {
+    const clean = cleanEmailCandidate(m);
+    if (!clean || isLikelyBounceOrNoiseEmail(clean)) {
       continue;
     }
     unique.add(clean);
@@ -401,6 +388,7 @@ export function discoverContactSubpathsFromHtml(rawHtml: string, baseOrigin: str
 export interface ContactPageSignals {
   pageUrl: string;
   emails: string[];
+  mailtoEmails?: string[];
   phones: string[];
   linkedinCompanyUrls: string[];
   linkedinProfileUrls: string[];
@@ -496,9 +484,17 @@ export function extractContactUsSignalsFromHtml(
   $('script, style, noscript, svg, iframe').remove();
   const cleanText = $('body').text().replace(/\s+/g, ' ').trim().slice(0, 22_000);
 
-  const emails = Array.from(
-    new Set([...extractEmails(mailtoEmails.join(' ')), ...extractEmails(cleanText)]),
-  ).slice(0, 25);
+  const cleanMailtoEmails = extractEmails(mailtoEmails.join(' '));
+  const cleanBodyEmails = extractEmails(cleanText);
+  const pageRoot = normalizeDomain(pageUrl);
+  const emails = Array.from(new Set([...cleanMailtoEmails, ...cleanBodyEmails]))
+    .sort((a, b) => {
+      const aOwn = Number(Boolean(pageRoot && normalizeDomain(a) === pageRoot));
+      const bOwn = Number(Boolean(pageRoot && normalizeDomain(b) === pageRoot));
+      if (bOwn !== aOwn) return bOwn - aOwn;
+      return Number(cleanMailtoEmails.includes(b)) - Number(cleanMailtoEmails.includes(a));
+    })
+    .slice(0, 25);
 
   const phones = Array.from(
     new Set([...telPhones, ...waPhones, ...extractPhones(cleanText)]),
@@ -507,6 +503,7 @@ export function extractContactUsSignalsFromHtml(
   return {
     pageUrl,
     emails,
+    mailtoEmails: cleanMailtoEmails,
     phones,
     linkedinCompanyUrls,
     linkedinProfileUrls,
@@ -534,6 +531,7 @@ export interface WebsiteStatutoryEvidence {
 export interface ContactUsHarvestBundle {
   contactPageUrl: string;
   emails: string[];
+  mailtoEmails: string[];
   phones: string[];
   linkedinCompanyUrls: string[];
   linkedinProfileUrls: string[];
@@ -679,6 +677,7 @@ export async function crawlContactPagesForDomain(
     return {
       contactPageUrl: '',
       emails: [],
+      mailtoEmails: [],
       phones: [],
       linkedinCompanyUrls: [],
       linkedinProfileUrls: [],
@@ -690,6 +689,7 @@ export async function crawlContactPagesForDomain(
   }
 
   const emailsSet = new Set<string>();
+  const mailtoEmailsSet = new Set<string>();
   const phonesSet = new Set<string>();
   const liCompanySet = new Set<string>();
   const liProfileSet = new Set<string>();
@@ -739,7 +739,10 @@ export async function crawlContactPagesForDomain(
 
   // Seed from already crawled pages
   for (const p of existingPages) {
-    for (const e of p.emails || []) emailsSet.add(e.toLowerCase().trim());
+    for (const e of p.emails || []) {
+      const clean = cleanEmailCandidate(e);
+      if (clean && !isLikelyBounceOrNoiseEmail(clean)) emailsSet.add(clean);
+    }
     for (const ph of p.phones || []) {
       const norm = normalizePhoneCandidate(ph) || ph.trim();
       if (norm) phonesSet.add(norm);
@@ -785,6 +788,7 @@ export async function crawlContactPagesForDomain(
       captureStatutoryFromText(res.footerText, res.page.url);
     }
     captureStatutoryFromText(res.page.extractedTextClean, res.page.url);
+    for (const e of res.signals.mailtoEmails || []) mailtoEmailsSet.add(e);
     for (const e of res.signals.emails) emailsSet.add(e);
     for (const ph of res.signals.phones) phonesSet.add(ph);
     for (const u of res.signals.linkedinCompanyUrls) liCompanySet.add(u);
@@ -855,6 +859,7 @@ export async function crawlContactPagesForDomain(
   return {
     contactPageUrl,
     emails: Array.from(emailsSet).slice(0, 25),
+    mailtoEmails: Array.from(mailtoEmailsSet).slice(0, 25),
     phones: Array.from(phonesSet).slice(0, 20),
     linkedinCompanyUrls: Array.from(liCompanySet).slice(0, 6),
     linkedinProfileUrls: Array.from(liProfileSet).slice(0, 10),
@@ -884,56 +889,7 @@ async function resolveWorkingOrigin(
   return { origin: `https://${domain}`, homePage: null };
 }
 
-export async function resolveMxWithGoogleDoh(
-  domain: string,
-): Promise<{ mxValid: boolean; mxHosts: string[] }> {
-  const cleanDomain = normalizeDomain(domain);
-  if (!cleanDomain) return { mxValid: false, mxHosts: [] };
-  try {
-    const res = await safeFetch(
-      `https://dns.google/resolve?name=${encodeURIComponent(cleanDomain)}&type=MX`,
-      { headers: { Accept: 'application/dns-json, application/json' } },
-      4500,
-    );
-    if (!res.ok) return { mxValid: false, mxHosts: [] };
-    const data = (await res.json()) as {
-      Status?: number;
-      Answer?: Array<{ type?: number; data?: string }>;
-    };
-    if (data.Status !== 0 || !Array.isArray(data.Answer)) {
-      return { mxValid: false, mxHosts: [] };
-    }
-    const hosts = data.Answer.filter((a) => a.type === 15 && typeof a.data === 'string')
-      .map((a) => {
-        const parts = String(a.data).trim().split(/\s+/);
-        return (parts[parts.length - 1] || '').replace(/\.$/, '');
-      })
-      .filter((h) => h && h !== '.')
-      .slice(0, 8);
-    return { mxValid: hosts.length > 0, mxHosts: hosts };
-  } catch {
-    return { mxValid: false, mxHosts: [] };
-  }
-}
-
-export async function resolveMxSafe(
-  domain: string,
-): Promise<{ mxValid: boolean; mxHosts: string[] }> {
-  try {
-    const records = await dns.resolveMx(domain);
-    const hosts = (records || [])
-      .sort((a, b) => a.priority - b.priority)
-      .map((r) => r.exchange)
-      .filter(Boolean)
-      .slice(0, 8);
-    if (hosts.length > 0) {
-      return { mxValid: true, mxHosts: hosts };
-    }
-  } catch {
-    // Fallback to Google DNS-over-HTTPS MX lookup
-  }
-  return resolveMxWithGoogleDoh(domain);
-}
+export { resolveMxSafe, resolveMxWithGoogleDoh };
 
 /**
  * Stage 3 fallback: queries Wayback Machine CDX API for archived /team, /about, or /contact pages

@@ -88,6 +88,8 @@ function friendlyEmailStatus(confidence: string): { label: string; color: string
       return { label: 'Unverified Email', color: 'text-[#D97706]' };
     case 'accept_all':
       return { label: 'Company Inbox', color: 'text-[#5C6470]' };
+    case 'no_mx':
+      return { label: 'No MX Record', color: 'text-[#DC2626]' };
     default:
       return { label: 'Phone / Link Only', color: 'text-[#8A929E]' };
   }

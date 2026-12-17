@@ -313,6 +313,14 @@
         "fallbackProvider": { "type": "string", "maxLength": 40 },
         "fallbackModel": { "type": "string", "maxLength": 120 },
         "modelNotice": { "type": "string", "maxLength": 500 },
+        "stageMode": {
+          "type": "string",
+          "enum": ["full_pipeline", "stage_1_discover", "stage_2_crawl", "stage_3_audit", "stage_4_enrich", "from_stage_2_to_4", "from_stage_3_to_4"]
+        },
+        "currentPhase": { "type": "string", "maxLength": 80 },
+        "checkpointTotal": { "type": "integer" },
+        "checkpointCompleted": { "type": "integer" },
+        "pendingLeadIds": { "type": "array", "description": "Remaining leadIds queued for resume from exact checkpoint." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -338,16 +346,16 @@
           "enum": ["runOverview", "leadMaster", "discoverySources", "crawlEvidence", "gateAudit", "leadEnrichment", "leadContacts"]
         },
         "outcome": { "type": "string", "enum": ["WORKED", "FAILED", "SKIPPED"] },
-        "phase": { "type": "string", "maxLength": 60 },
+        "phase": { "type": "string", "maxLength": 120 },
         "leadId": { "type": "string", "maxLength": 128 },
-        "domain": { "type": "string", "maxLength": 255 },
-        "companyName": { "type": "string", "maxLength": 240 },
-        "badge": { "type": "string", "maxLength": 80 },
-        "summary": { "type": "string", "maxLength": 1000 },
-        "errorReason": { "type": "string", "maxLength": 1000 },
-        "metricsText": { "type": "string", "maxLength": 600 },
+        "domain": { "type": "string", "maxLength": 400 },
+        "companyName": { "type": "string", "maxLength": 400 },
+        "badge": { "type": "string", "maxLength": 160 },
+        "summary": { "type": "string", "maxLength": 3000 },
+        "errorReason": { "type": "string", "maxLength": 3000 },
+        "metricsText": { "type": "string", "maxLength": 1500 },
         "usedFallback": { "type": "boolean" },
-        "activeModel": { "type": "string", "maxLength": 120 },
+        "activeModel": { "type": "string", "maxLength": 200 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -541,14 +549,14 @@
         "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "actorEmail": { "type": "string", "minLength": 1, "maxLength": 200 },
         "actorRole": { "type": "string", "maxLength": 80 },
-        "category": { "type": "string", "enum": ["scope", "rule", "source", "access_grant", "ai_policy", "mcp", "database_sync", "system"] },
+        "category": { "type": "string", "enum": ["scope", "rule", "gate_rule", "source", "custom_source", "access_grant", "access_control", "ai_policy", "mcp", "mcp_connector", "database_sync", "system"] },
         "action": { "type": "string", "enum": ["create", "update", "delete", "sync", "config"] },
         "targetId": { "type": "string", "maxLength": 200 },
         "targetName": { "type": "string", "maxLength": 240 },
         "scopeId": { "type": "string", "maxLength": 128 },
         "summary": { "type": "string", "maxLength": 1000 },
-        "beforeJson": { "type": "string", "maxLength": 6000 },
-        "afterJson": { "type": "string", "maxLength": 6000 },
+        "beforeJson": { "type": "string", "maxLength": 8000 },
+        "afterJson": { "type": "string", "maxLength": 8000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -578,8 +586,10 @@
         "model": { "type": "string", "maxLength": 120 },
         "targetUrl": { "type": "string", "maxLength": 600 },
         "domain": { "type": "string", "maxLength": 255 },
+        "leadId": { "type": "string", "maxLength": 128 },
         "actorEmail": { "type": "string", "maxLength": 200 },
-        "details": { "type": "string", "maxLength": 2500 },
+        "details": { "type": "string", "maxLength": 4000 },
+        "stack": { "type": "string", "maxLength": 2000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [

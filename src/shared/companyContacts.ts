@@ -203,7 +203,12 @@ export function buildCompanyContactRows(
     const primaryContact = dedupedContacts[0];
 
     const allEmails = dedupeStrings(
-      [...dedupedContacts.map((c) => c.email), lead?.primaryEmail],
+      [
+        ...dedupedContacts
+          .filter((c) => c.email && c.emailConfidence !== 'no_mx')
+          .map((c) => c.email),
+        lead?.mxValid !== false ? lead?.primaryEmail : '',
+      ],
       true,
     );
     const allPhones = dedupePhones([...dedupedContacts.map((c) => c.phone), lead?.primaryPhone]);

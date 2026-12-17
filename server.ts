@@ -76,6 +76,10 @@ import {
   verifyWorkspaceCaller,
 } from './server/workspaceAccess.ts';
 import { runSingleTinyFishDiagnostic } from './server/tinyfish.ts';
+import {
+  backgroundJobManager,
+  type StartBackgroundJobInput,
+} from './server/backgroundJobs.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -167,7 +171,8 @@ async function startServer() {
     const skipSelfPolling =
       req.path === '/health' ||
       req.path.startsWith('/admin/tech-logs') ||
-      req.path.startsWith('/pipeline/run-logs');
+      req.path.startsWith('/pipeline/run-logs') ||
+      (req.method === 'GET' && req.path.startsWith('/jobs'));
 
     res.on('finish', () => {
       if (skipSelfPolling) return;
@@ -309,6 +314,7 @@ async function startServer() {
         const stdout = child_process.execFileSync('git', args, {
           cwd,
           encoding: 'utf8',
+          maxBuffer: 10 * 1024 * 1024,
           stdio: ['ignore', 'pipe', 'pipe'],
           env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
         });
@@ -1509,6 +1515,326 @@ async function startServer() {
         error: redactSecret(
           err instanceof Error ? err.message : 'Could not parse uploaded lead file.',
         ),
+      });
+    }
+  });
+
+  // --- Persistent Background Job Routes (Survive tab close, reload, throttling) ---
+
+  const extractMcpTokensMap = (raw: unknown): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        out[k.slice(0, 128)] = v.trim().slice(0, 2000);
+      }
+    }
+    return out;
+  };
+
+  app.get('/api/jobs', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, jobs: [], error: 'Authentication required.' });
+        return;
+      }
+      const scopeId = typeof req.query.scopeId === 'string' ? req.query.scopeId.trim() : '';
+      const jobs = backgroundJobManager.listJobs({
+        ownerId: caller.uid,
+        scopeId: scopeId || undefined,
+        includeAllOwners: caller.isSuperAdmin,
+      });
+      res.json({ ok: true, jobs });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        jobs: [],
+        error: redactSecret(err instanceof Error ? err.message : String(err)),
+      });
+    }
+  });
+
+  app.get('/api/jobs/:runId', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const runId = String(req.params.runId || '').trim();
+      const jobOwner = backgroundJobManager.getJobOwnerId(runId);
+      if (!jobOwner) {
+        res.status(404).json({ ok: false, error: 'Background job checkpoint not found.' });
+        return;
+      }
+      if (!caller.isSuperAdmin && jobOwner !== caller.uid) {
+        res.status(403).json({ ok: false, error: 'Access denied for this background job.' });
+        return;
+      }
+      const sinceSeq = Number(req.query.sinceSeq) || 0;
+      const snapshot = backgroundJobManager.getJobSnapshot(runId, sinceSeq);
+      if (!snapshot) {
+        res.status(404).json({ ok: false, error: 'Background job checkpoint not found.' });
+        return;
+      }
+      res.json(snapshot);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactSecret(err instanceof Error ? err.message : String(err)),
+      });
+    }
+  });
+
+  app.post('/api/jobs/start', async (req: Request, res: Response) => {
+    const primaryApiKey = extractPrimaryApiKey(req);
+    const fallbackApiKey = extractFallbackKey(req);
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const scope = body.scope;
+      if (!scope || typeof scope !== 'object' || typeof scope.scopeId !== 'string') {
+        res.status(400).json({ ok: false, error: 'Valid target scope payload is required.' });
+        return;
+      }
+      const ownsScope = scope.ownerId === caller.uid;
+      if (
+        !caller.isSuperAdmin &&
+        (caller.role === 'none' || (caller.role === 'viewer' && !ownsScope))
+      ) {
+        res.status(403).json({ ok: false, error: 'Run permission is required to start background jobs.' });
+        return;
+      }
+      if (
+        !caller.isSuperAdmin &&
+        !caller.allScopes &&
+        !ownsScope &&
+        !caller.allowedScopeIds.includes(scope.scopeId)
+      ) {
+        res.status(403).json({ ok: false, error: 'You do not have permission for this scope.' });
+        return;
+      }
+
+      const enrichmentCfg = extractServerEnrichmentConfig(req);
+      const jobInput: StartBackgroundJobInput = {
+        runId: typeof body.runId === 'string' ? body.runId.trim() : '',
+        ownerId: caller.uid,
+        actorEmail: caller.email,
+        jobType: body.jobType === 'enrich_pending_batch' ? 'enrich_pending_batch' : 'pipeline',
+        scope,
+        allScopes: Array.isArray(body.allScopes) ? body.allScopes : undefined,
+        activeRules: Array.isArray(body.activeRules) ? body.activeRules : [],
+        customSources: Array.isArray(body.customSources) ? body.customSources : [],
+        mcpConnectors: Array.isArray(body.mcpConnectors) ? body.mcpConnectors : [],
+        modelPolicy: body.modelPolicy,
+        triggerMode: body.triggerMode || 'daily_batch',
+        stageMode: body.stageMode,
+        overrideSourceIds: Array.isArray(body.overrideSourceIds)
+          ? body.overrideSourceIds
+          : undefined,
+        existingDomains: Array.isArray(body.existingDomains) ? body.existingDomains : [],
+        initialItems: Array.isArray(body.initialItems) ? body.initialItems : undefined,
+        importOnly: Boolean(body.importOnly),
+        reprocessCompleted: Boolean(body.reprocessCompleted),
+        skipAlreadyEnriched: Boolean(body.skipAlreadyEnriched),
+        forceEnrichAll: Boolean(body.forceEnrichAll),
+        useApplicableMcpConnectors: body.useApplicableMcpConnectors !== false,
+        manualInput: typeof body.manualInput === 'string' ? body.manualInput : '',
+      };
+
+      const job = backgroundJobManager.startJob(jobInput, {
+        primaryApiKey,
+        fallbackApiKey,
+        enrichmentKeys: enrichmentCfg.keys,
+        disabledEnrichmentProviders: enrichmentCfg.disabled,
+        mcpAuthTokens: extractMcpTokensMap(body.mcpAuthTokens),
+      });
+
+      res.json({ ok: true, job });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactSecret(err instanceof Error ? err.message : String(err), [
+          primaryApiKey,
+          fallbackApiKey,
+        ]),
+      });
+    }
+  });
+
+  app.post('/api/jobs/:runId/resume', async (req: Request, res: Response) => {
+    const primaryApiKey = extractPrimaryApiKey(req);
+    const fallbackApiKey = extractFallbackKey(req);
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const runId = String(req.params.runId || '').trim();
+      const jobOwner = backgroundJobManager.getJobOwnerId(runId);
+      if (!jobOwner) {
+        res.status(404).json({ ok: false, error: 'Background job checkpoint not found.' });
+        return;
+      }
+      if (!caller.isSuperAdmin && jobOwner !== caller.uid) {
+        res.status(403).json({ ok: false, error: 'Access denied for this background job.' });
+        return;
+      }
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const enrichmentCfg = extractServerEnrichmentConfig(req);
+      const job = backgroundJobManager.resumeJob(
+        runId,
+        {
+          primaryApiKey,
+          fallbackApiKey,
+          enrichmentKeys: enrichmentCfg.keys,
+          disabledEnrichmentProviders: enrichmentCfg.disabled,
+          mcpAuthTokens: extractMcpTokensMap(body.mcpAuthTokens),
+        },
+        {
+          scope: body.scope && typeof body.scope === 'object' ? body.scope : undefined,
+          activeRules: Array.isArray(body.activeRules) ? body.activeRules : undefined,
+          customSources: Array.isArray(body.customSources) ? body.customSources : undefined,
+          mcpConnectors: Array.isArray(body.mcpConnectors) ? body.mcpConnectors : undefined,
+          modelPolicy: body.modelPolicy && typeof body.modelPolicy === 'object' ? body.modelPolicy : undefined,
+        },
+      );
+      res.json({ ok: true, job });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactSecret(err instanceof Error ? err.message : String(err), [
+          primaryApiKey,
+          fallbackApiKey,
+        ]),
+      });
+    }
+  });
+
+  app.post('/api/jobs/:runId/stop', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const runId = String(req.params.runId || '').trim();
+      const jobOwner = backgroundJobManager.getJobOwnerId(runId);
+      if (!jobOwner) {
+        res.status(404).json({ ok: false, error: 'Background job not found.' });
+        return;
+      }
+      if (!caller.isSuperAdmin && jobOwner !== caller.uid) {
+        res.status(403).json({ ok: false, error: 'Access denied for this background job.' });
+        return;
+      }
+      const job = await backgroundJobManager.stopJob(runId);
+      res.json({ ok: true, job });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactSecret(err instanceof Error ? err.message : String(err)),
+      });
+    }
+  });
+
+  app.post('/api/jobs/:runId/ack-sync', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const runId = String(req.params.runId || '').trim();
+      const jobOwner = backgroundJobManager.getJobOwnerId(runId);
+      if (!jobOwner) {
+        res.status(404).json({ ok: false, error: 'Background job not found.' });
+        return;
+      }
+      if (!caller.isSuperAdmin && jobOwner !== caller.uid) {
+        res.status(403).json({ ok: false, error: 'Access denied for this background job.' });
+        return;
+      }
+      const syncedSeq = Number(req.body?.syncedSeq) || 0;
+      const job = backgroundJobManager.ackSync(runId, syncedSeq);
+      res.json({ ok: true, job });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactSecret(err instanceof Error ? err.message : String(err)),
+      });
+    }
+  });
+
+  app.delete('/api/jobs/:runId', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyWorkspaceCaller(
+        req.headers.authorization,
+        typeof req.headers['x-active-persona'] === 'string'
+          ? req.headers['x-active-persona']
+          : undefined,
+      );
+      if (!caller.authenticated) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const runId = String(req.params.runId || '').trim();
+      const jobOwner = backgroundJobManager.getJobOwnerId(runId);
+      if (!jobOwner) {
+        res.status(404).json({ ok: false, error: 'Background job not found.' });
+        return;
+      }
+      if (!caller.isSuperAdmin && jobOwner !== caller.uid) {
+        res.status(403).json({ ok: false, error: 'Access denied for this background job.' });
+        return;
+      }
+      const dismissed = backgroundJobManager.dismissJob(runId);
+      if (!dismissed) {
+        res.status(400).json({ ok: false, error: 'Cannot dismiss a running background job. Pause it first.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: redactSecret(err instanceof Error ? err.message : String(err)),
       });
     }
   });
