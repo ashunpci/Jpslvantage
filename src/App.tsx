@@ -2445,6 +2445,99 @@ function PortalShell() {
     },
   ).length;
 
+  const isPipelineRunning = Boolean(liveProgress?.running);
+
+  const resumablePipelineRuns = useMemo<ResumablePipelineRunInfo[]>(() => {
+    const dismissedSet = new Set(dismissedResumeIds);
+    const serverByRunId = new Map<string, BackgroundJobProgress>();
+    const serverRunningIds = new Set<string>();
+    for (const j of backgroundJobs) {
+      serverByRunId.set(j.runId, j);
+      if (j.running) serverRunningIds.add(j.runId);
+    }
+
+    const itemsByRunId = new Map<string, ResumablePipelineRunInfo>();
+
+    for (const j of backgroundJobs) {
+      if (j.jobType !== 'pipeline' || j.running || !j.resumable || j.status === 'completed') {
+        continue;
+      }
+      if (dismissedSet.has(j.runId) || !canRunForScope(j.scopeId)) continue;
+      if (liveProgress?.running && liveProgress.runId === j.runId) continue;
+      itemsByRunId.set(j.runId, {
+        runId: j.runId,
+        scopeId: j.scopeId,
+        scopeName: j.scopeName,
+        stageMode: j.stageMode,
+        triggerMode: j.triggerMode,
+        status: j.status,
+        phaseLabel: j.phaseLabel,
+        processedCount: j.processedCandidates,
+        totalCount: j.totalCandidates,
+        pendingLeadIds: j.pendingLeadIds || [],
+        hasServerCheckpoint: true,
+        updatedAt: j.updatedAt,
+      });
+    }
+
+    for (const r of runs) {
+      if (itemsByRunId.has(r.runId)) continue;
+      if (dismissedSet.has(r.runId) || !canRunForScope(r.scopeId)) continue;
+      if (liveProgress?.running && liveProgress.runId === r.runId) continue;
+      if (serverRunningIds.has(r.runId)) continue;
+      if (r.status === 'completed') continue;
+
+      const hasExplicitPending = Array.isArray(r.pendingLeadIds) && r.pendingLeadIds.length > 0;
+      const hasCheckpointedStage =
+        Boolean(r.stageMode) &&
+        (r.status === 'aborted' || r.status === 'failed' || r.status === 'running');
+      if (!hasExplicitPending && !hasCheckpointedStage) continue;
+
+      const totalCount =
+        r.checkpointTotal ??
+        ((r.checkpointCompleted || 0) + (r.pendingLeadIds?.length || 0));
+      const processedCount = r.checkpointCompleted || 0;
+
+      itemsByRunId.set(r.runId, {
+        runId: r.runId,
+        scopeId: r.scopeId,
+        scopeName: r.scopeName,
+        stageMode: r.stageMode || 'full_pipeline',
+        triggerMode: r.triggerMode,
+        status: r.status === 'running' ? 'aborted' : r.status,
+        phaseLabel:
+          r.status === 'failed'
+            ? 'Failed (Checkpoint Saved — Can Resume)'
+            : 'Paused at Checkpoint (Ready to Resume)',
+        processedCount,
+        totalCount,
+        pendingLeadIds: r.pendingLeadIds || [],
+        hasServerCheckpoint: false,
+      });
+    }
+
+    return Array.from(itemsByRunId.values()).slice(0, 12);
+  }, [backgroundJobs, runs, dismissedResumeIds, canRunForScope, liveProgress?.running, liveProgress?.runId]);
+
+  const resumableBatchEnrichJobs = useMemo(
+    () =>
+      backgroundJobs.filter(
+        (j) =>
+          j.jobType === 'enrich_pending_batch' &&
+          !j.running &&
+          j.resumable &&
+          j.status !== 'completed' &&
+          !dismissedResumeIds.includes(j.runId) &&
+          canRunForScope(j.scopeId),
+      ),
+    [backgroundJobs, dismissedResumeIds, canRunForScope],
+  );
+
+  const activeScopeResumableRun = useMemo(
+    () => resumablePipelineRuns.find((r) => r.scopeId === activeScopeId) || null,
+    [resumablePipelineRuns, activeScopeId],
+  );
+
   const handleSignIn = async () => {
     setAuthError('');
     try {
@@ -2601,97 +2694,6 @@ function PortalShell() {
       return true;
     }),
   })).filter((group) => group.items.length > 0);
-
-  const isPipelineRunning = Boolean(liveProgress?.running);
-
-  const resumablePipelineRuns = useMemo<ResumablePipelineRunInfo[]>(() => {
-    const dismissedSet = new Set(dismissedResumeIds);
-    const serverByRunId = new Map<string, BackgroundJobProgress>();
-    const serverRunningIds = new Set<string>();
-    for (const j of backgroundJobs) {
-      serverByRunId.set(j.runId, j);
-      if (j.running) serverRunningIds.add(j.runId);
-    }
-
-    const itemsByRunId = new Map<string, ResumablePipelineRunInfo>();
-
-    for (const j of backgroundJobs) {
-      if (j.jobType !== 'pipeline' || j.running || !j.resumable || j.status === 'completed') {
-        continue;
-      }
-      if (dismissedSet.has(j.runId) || !canRunForScope(j.scopeId)) continue;
-      if (liveProgress?.running && liveProgress.runId === j.runId) continue;
-      itemsByRunId.set(j.runId, {
-        runId: j.runId,
-        scopeId: j.scopeId,
-        scopeName: j.scopeName,
-        stageMode: j.stageMode,
-        triggerMode: j.triggerMode,
-        status: j.status,
-        phaseLabel: j.phaseLabel,
-        processedCount: j.processedCandidates,
-        totalCount: j.totalCandidates,
-        pendingLeadIds: j.pendingLeadIds || [],
-        hasServerCheckpoint: true,
-        updatedAt: j.updatedAt,
-      });
-    }
-
-    for (const r of runs) {
-      if (itemsByRunId.has(r.runId)) continue;
-      if (dismissedSet.has(r.runId) || !canRunForScope(r.scopeId)) continue;
-      if (liveProgress?.running && liveProgress.runId === r.runId) continue;
-      if (serverRunningIds.has(r.runId)) continue;
-      if (r.status === 'completed') continue;
-
-      const hasExplicitPending = Array.isArray(r.pendingLeadIds) && r.pendingLeadIds.length > 0;
-      const hasCheckpointedStage = Boolean(r.stageMode) && (r.status === 'aborted' || r.status === 'failed' || r.status === 'running');
-      if (!hasExplicitPending && !hasCheckpointedStage) continue;
-
-      const totalCount =
-        r.checkpointTotal ??
-        ((r.checkpointCompleted || 0) + (r.pendingLeadIds?.length || 0));
-      const processedCount = r.checkpointCompleted || 0;
-
-      itemsByRunId.set(r.runId, {
-        runId: r.runId,
-        scopeId: r.scopeId,
-        scopeName: r.scopeName,
-        stageMode: r.stageMode || 'full_pipeline',
-        triggerMode: r.triggerMode,
-        status: r.status === 'running' ? 'aborted' : r.status,
-        phaseLabel:
-          r.status === 'failed'
-            ? 'Failed (Checkpoint Saved — Can Resume)'
-            : 'Paused at Checkpoint (Ready to Resume)',
-        processedCount,
-        totalCount,
-        pendingLeadIds: r.pendingLeadIds || [],
-        hasServerCheckpoint: false,
-      });
-    }
-
-    return Array.from(itemsByRunId.values()).slice(0, 12);
-  }, [backgroundJobs, runs, dismissedResumeIds, canRunForScope, liveProgress?.running, liveProgress?.runId]);
-
-  const resumableBatchEnrichJobs = useMemo(
-    () =>
-      backgroundJobs.filter(
-        (j) =>
-          j.jobType === 'enrich_pending_batch' &&
-          !j.running &&
-          j.resumable &&
-          j.status !== 'completed' &&
-          !dismissedResumeIds.includes(j.runId) &&
-          canRunForScope(j.scopeId),
-      ),
-    [backgroundJobs, dismissedResumeIds, canRunForScope],
-  );
-
-  const activeScopeResumableRun = useMemo(
-    () => resumablePipelineRuns.find((r) => r.scopeId === activeScopeId) || null,
-    [resumablePipelineRuns, activeScopeId],
-  );
 
   const currentBreadcrumb = TAB_DISPLAY_LABELS[filters.tab] || { label: 'Home' };
 
