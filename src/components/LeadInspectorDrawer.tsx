@@ -493,11 +493,11 @@ export function LeadInspectorDrawer({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full sm:justify-end">
             {canRun && isQualified && onEnrichLeadDirect && (
               <button
                 type="button"
-                disabled={isEnriching || isPipelineRunning}
+                disabled={isEnriching}
                 onClick={() => onEnrichLeadDirect(lead)}
                 className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50 whitespace-nowrap"
               >
@@ -516,10 +516,16 @@ export function LeadInspectorDrawer({
             {canRun && onReAuditAndEnrichLead && (
               <button
                 type="button"
-                disabled={isPipelineRunning || isEnriching}
+                disabled={isEnriching}
                 onClick={() => onReAuditAndEnrichLead(lead)}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
-                title="Re-evaluate this lead against the latest gates & criteria and run additional enrichment if qualified"
+                className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap transition-opacity ${
+                  isPipelineRunning ? 'opacity-70' : ''
+                }`}
+                title={
+                  isPipelineRunning
+                    ? 'Another background job is active — click to view live progress'
+                    : 'Re-evaluate this lead against the latest gates & criteria and run additional enrichment if qualified'
+                }
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 Re-Audit &amp; Enrich
@@ -528,9 +534,11 @@ export function LeadInspectorDrawer({
             {canRun && (
               <button
                 type="button"
-                disabled={isPipelineRunning || isEnriching}
+                disabled={isEnriching}
                 onClick={() => onReEnrichLead(lead)}
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium border border-[#E5E7EB] text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-50 whitespace-nowrap"
+                className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 text-xs font-medium border border-[#E5E7EB] text-[#1A1A1A] rounded-md hover:bg-[#F5F6F8] disabled:opacity-50 whitespace-nowrap transition-opacity ${
+                  isPipelineRunning ? 'opacity-70' : ''
+                }`}
               >
                 <RotateCw className="w-3.5 h-3.5" />
                 Re-Check Website

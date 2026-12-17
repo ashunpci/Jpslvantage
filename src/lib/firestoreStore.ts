@@ -1999,6 +1999,24 @@ export async function fetchLeadDossier(
   return { discoverySources, crawlEvidence, gateAudits, enrichments, contacts, mcpExecutions };
 }
 
+export async function fetchLeadCrawlPagesOnly(
+  leadId: string,
+): Promise<CrawlEvidenceRecord[]> {
+  try {
+    const q = query(collection(db, 'leads', leadId, 'crawlEvidence'), limit(12));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as CrawlEvidenceRecord)
+      .sort((a, b) => {
+        const da = toDateSafe(a.createdAt)?.getTime() || 0;
+        const dbTime = toDateSafe(b.createdAt)?.getTime() || 0;
+        return dbTime - da;
+      });
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchRunAuditEntries(
   runId: string,
 ): Promise<RunAuditEntryRecord[]> {

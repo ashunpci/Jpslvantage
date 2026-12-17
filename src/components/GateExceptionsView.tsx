@@ -212,9 +212,11 @@ export function GateExceptionsView({
                 {canRun && (
                   <button
                     type="button"
-                    disabled={isPipelineRunning || Boolean(enrichingLeadIds[lead.leadId])}
+                    disabled={Boolean(enrichingLeadIds[lead.leadId])}
                     onClick={() => onReAuditLead(lead)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium border border-[#E5E7EB] text-[#1A1A1A] rounded-md disabled:opacity-50"
+                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium border border-[#E5E7EB] text-[#1A1A1A] rounded-md disabled:opacity-50 transition-opacity ${
+                      isPipelineRunning ? 'opacity-70' : ''
+                    }`}
                   >
                     <RotateCw className="w-3.5 h-3.5" />
                     Re-Audit
@@ -309,9 +311,11 @@ export function GateExceptionsView({
                     {canRun && (
                       <button
                         type="button"
-                        disabled={isPipelineRunning || Boolean(enrichingLeadIds[lead.leadId])}
+                        disabled={Boolean(enrichingLeadIds[lead.leadId])}
                         onClick={() => onReAuditLead(lead)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-[#E5E7EB] rounded hover:bg-[#F5F6F8] disabled:opacity-50"
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-[#E5E7EB] rounded hover:bg-[#F5F6F8] disabled:opacity-50 transition-opacity ${
+                          isPipelineRunning ? 'opacity-70' : ''
+                        }`}
                       >
                         <RotateCw className="w-3 h-3" />
                         Re-Audit

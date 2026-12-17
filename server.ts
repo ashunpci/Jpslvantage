@@ -143,7 +143,7 @@ function extractServerEnrichmentConfig(req: Request): {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   // Ensure API responses are never cached, bind Primary Gemini Key + TechLog run context, and record API telemetry
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {

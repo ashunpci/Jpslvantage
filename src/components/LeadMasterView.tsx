@@ -54,6 +54,7 @@ interface LeadMasterViewProps {
   activeFilterCount: number;
   canDownload?: boolean;
   canRun?: boolean;
+  canRunScope?: (scopeId?: string) => boolean;
   isAdmin?: boolean;
   canDeleteLead?: (lead: LeadMasterRecord) => boolean;
   isPipelineRunning?: boolean;
@@ -118,6 +119,7 @@ export function LeadMasterView({
   activeFilterCount,
   canDownload = true,
   canRun = true,
+  canRunScope,
   isAdmin = false,
   canDeleteLead,
   isPipelineRunning = false,
@@ -305,6 +307,20 @@ export function LeadMasterView({
     return resumableBatchEnrichJobs[0] || null;
   }, [resumableBatchEnrichJobs, effectiveScopeId]);
   const isBusy = Boolean(bulkEnrichProgress || bulkDeleteProgress || isPipelineRunning);
+  const canRunForLead = (lead: LeadMasterRecord) =>
+    canRunScope ? canRunScope(lead.scopeId) : canRun;
+  const runnableFiltered = useMemo(
+    () => filtered.filter((l) => canRunForLead(l)),
+    [filtered, canRunScope, canRun],
+  );
+  const runnableRunScoped = useMemo(
+    () => runScopedLeads.filter((l) => canRunForLead(l)),
+    [runScopedLeads, canRunScope, canRun],
+  );
+  const runnableSelected = useMemo(
+    () => selectedLeads.filter((l) => canRunForLead(l)),
+    [selectedLeads, canRunScope, canRun],
+  );
 
   return (
     <div className="space-y-5">
@@ -324,23 +340,28 @@ export function LeadMasterView({
               : 'Select leads to re-audit under updated criteria, run additional enrichment, or delete individually or in bulk.'}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {canRun && onReAuditAndEnrichLeads && filtered.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full lg:justify-end">
+          {onReAuditAndEnrichLeads && runnableFiltered.length > 0 && (
             <button
               type="button"
-              disabled={isBusy}
               onClick={() =>
-                onReAuditAndEnrichLeads(filtered, {
+                onReAuditAndEnrichLeads(runnableFiltered, {
                   stageMode: 'from_stage_3_to_4',
                   skipAlreadyEnriched: false,
-                  label: `${filtered.length} filtered lead(s)`,
+                  label: `${runnableFiltered.length} filtered lead(s)`,
                 })
               }
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
-              title="Re-evaluate visible leads against current scope gates & criteria, then run additional enrichment on qualifying leads"
+              className={`w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] whitespace-nowrap transition-opacity ${
+                isBusy ? 'opacity-70' : ''
+              }`}
+              title={
+                isBusy
+                  ? 'Another background job is active — click to view status or switch'
+                  : 'Re-evaluate visible leads against current scope gates & criteria, then run additional enrichment on qualifying leads'
+              }
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              Re-Audit &amp; Enrich ({filtered.length})
+              Re-Audit &amp; Enrich ({runnableFiltered.length})
             </button>
           )}
           {canRun && onEnrichPendingLeads && (pendingFiltered.length > 0 || bulkEnrichProgress) && (
@@ -540,18 +561,24 @@ export function LeadMasterView({
                 Select All in Run ({runScopedLeads.length})
               </button>
             )}
-            {canRun && onReAuditAndEnrichLeads && runScopedLeads.length > 0 && (
+            {onReAuditAndEnrichLeads && runnableRunScoped.length > 0 && (
               <button
                 type="button"
-                disabled={isBusy}
                 onClick={() =>
-                  onReAuditAndEnrichLeads(runScopedLeads, {
+                  onReAuditAndEnrichLeads(runnableRunScoped, {
                     stageMode: 'from_stage_3_to_4',
                     skipAlreadyEnriched: false,
                     label: `run ${resolvedRunId}`,
                   })
                 }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] transition-opacity ${
+                  isBusy ? 'opacity-70' : ''
+                }`}
+                title={
+                  isBusy
+                    ? 'Another background job is active — click to view status'
+                    : 'Re-evaluate leads in this run against current gates & criteria and enrich qualifying leads'
+                }
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Re-Audit &amp; Enrich Run
@@ -646,39 +673,49 @@ export function LeadMasterView({
 
           {!bulkDeleteProgress && (
             <div className="flex flex-wrap items-center gap-2">
-              {canRun && onReAuditAndEnrichLeads && (
+              {onReAuditAndEnrichLeads && runnableSelected.length > 0 && (
                 <>
                   <button
                     type="button"
-                    disabled={isBusy}
                     onClick={() =>
-                      onReAuditAndEnrichLeads(selectedLeads, {
+                      onReAuditAndEnrichLeads(runnableSelected, {
                         stageMode: 'from_stage_3_to_4',
                         skipAlreadyEnriched: false,
-                        label: `${selectedLeads.length} selected lead(s)`,
+                        label: `${runnableSelected.length} selected lead(s)`,
                       })
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50"
-                    title="Re-evaluate selected leads against the latest gates & scope criteria, then run enrichment on qualifying leads"
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] transition-opacity ${
+                      isBusy ? 'opacity-70' : ''
+                    }`}
+                    title={
+                      isBusy
+                        ? 'Another background job is active — click to view status'
+                        : 'Re-evaluate selected leads against the latest gates & scope criteria, then run enrichment on qualifying leads'
+                    }
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
-                    Re-Audit &amp; Enrich ({selectedLeads.length})
+                    Re-Audit &amp; Enrich ({runnableSelected.length})
                   </button>
                   <button
                     type="button"
-                    disabled={isBusy}
                     onClick={() =>
-                      onReAuditAndEnrichLeads(selectedLeads, {
+                      onReAuditAndEnrichLeads(runnableSelected, {
                         stageMode: 'stage_4_enrich',
                         forceEnrichAll: true,
-                        label: `${selectedLeads.length} selected lead(s)`,
+                        label: `${runnableSelected.length} selected lead(s)`,
                       })
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-white text-[#5A189A] rounded-md hover:bg-[#F7F2FC] disabled:opacity-50"
-                    title="Run additional Stage 4 registry, contact, and MCP enrichment directly on selected leads"
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-white text-[#5A189A] rounded-md hover:bg-[#F7F2FC] transition-opacity ${
+                      isBusy ? 'opacity-70' : ''
+                    }`}
+                    title={
+                      isBusy
+                        ? 'Another background job is active — click to view status'
+                        : 'Run additional Stage 4 registry, contact, and MCP enrichment directly on selected leads'
+                    }
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    Additional Enrich ({selectedLeads.length})
+                    Additional Enrich ({runnableSelected.length})
                   </button>
                 </>
               )}

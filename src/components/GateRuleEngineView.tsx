@@ -186,7 +186,7 @@ export function GateRuleEngineView({
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 shrink-0">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 min-w-0 max-w-full lg:justify-end">
           <select
             value={scope.scopeId}
             onChange={(e) => onSelectScope(e.target.value)}
@@ -203,12 +203,17 @@ export function GateRuleEngineView({
             {canRun && onReAuditAndEnrichScope && scopeLeadsCount > 0 && (
               <button
                 type="button"
-                disabled={isPipelineRunning}
                 onClick={() =>
                   onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: false })
                 }
-                className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50 whitespace-nowrap"
-                title="Re-audit existing leads under current gates and run additional enrichment"
+                className={`inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] whitespace-nowrap transition-opacity ${
+                  isPipelineRunning ? 'opacity-70' : ''
+                }`}
+                title={
+                  isPipelineRunning
+                    ? 'Another background job is active — click to view live progress'
+                    : 'Re-audit existing leads under current gates and run additional enrichment'
+                }
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Re-Audit &amp; Enrich ({scopeLeadsCount})
@@ -253,24 +258,26 @@ export function GateRuleEngineView({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={isPipelineRunning}
               onClick={() => {
                 setRulesChanged(false);
                 onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: true });
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] transition-opacity ${
+                isPipelineRunning ? 'opacity-70' : ''
+              }`}
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Enrich Newly Qualified
             </button>
             <button
               type="button"
-              disabled={isPipelineRunning}
               onClick={() => {
                 setRulesChanged(false);
                 onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: false });
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-white text-[#5A189A] rounded-md hover:bg-[#F7F2FC] disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-white text-[#5A189A] rounded-md hover:bg-[#F7F2FC] transition-opacity ${
+                isPipelineRunning ? 'opacity-70' : ''
+              }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
               Re-Audit &amp; Re-Enrich All ({scopeLeadsCount})

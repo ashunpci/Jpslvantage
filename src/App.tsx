@@ -88,6 +88,7 @@ import {
   attachToBatchEnrichJob,
   enrichPendingLeadsBatch,
   enrichSingleLeadDirect,
+  jobProgressToLiveProgress,
   resumeBatchEnrichJob,
   resumeHarvestPipeline,
   runHarvestPipeline,
@@ -100,6 +101,7 @@ import {
   apiDismissBackgroundJob,
   apiDownloadProductDoc,
   apiDownloadXlsx,
+  apiFetchBackgroundJob,
   apiFetchJson,
   apiListBackgroundJobs,
 } from './lib/safeJson.ts';
@@ -885,10 +887,53 @@ function PortalShell() {
       overrideCustomSources?: CustomSourceRecord[];
     }) => {
       if (!uid) return;
-      if (liveProgress?.running) {
-        navigateTo('console', { scopeId: params.scope.scopeId });
-        showToast('A lead search is already running. Showing live progress.', 'info');
+      if (bulkDeleteProgress) {
+        showToast('Wait for bulk lead deletion to finish before launching Re-Audit & Enrich.', 'info');
         return;
+      }
+      if (bulkEnrichProgress) {
+        showToast('Batch enrichment is running — pause or wait for completion before launching another job.', 'info');
+        return;
+      }
+      if (liveProgress?.running) {
+        let stillRunning = true;
+        if (liveProgress.runId && user) {
+          try {
+            const idToken = await user.getIdToken();
+            const snap = await apiFetchBackgroundJob({
+              runId: liveProgress.runId,
+              idToken,
+              activePersona: permissions.userType,
+            });
+            stillRunning = Boolean(snap?.job?.running);
+            if (!stillRunning && snap?.job) {
+              setLiveProgress(jobProgressToLiveProgress(snap.job));
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/404|not found/i.test(msg)) {
+              stillRunning = false;
+              setLiveProgress((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      running: false,
+                      status: 'aborted',
+                      phaseLabel: 'Background Job Closed',
+                    }
+                  : null,
+              );
+            }
+          }
+        }
+        if (stillRunning) {
+          navigateTo('console', { scopeId: liveProgress.scopeId || params.scope.scopeId });
+          showToast(
+            `A background job is currently running (${liveProgress.scopeName || 'Active Scope'}). Pause it or wait for completion first.`,
+            'info',
+          );
+          return;
+        }
       }
       const allowedToRunThisScope =
         canRunForScope(params.scope.scopeId) ||
@@ -976,8 +1021,15 @@ function PortalShell() {
     },
     [
       uid,
+      user,
       config,
       liveProgress?.running,
+      liveProgress?.runId,
+      liveProgress?.scopeId,
+      liveProgress?.scopeName,
+      bulkDeleteProgress,
+      bulkEnrichProgress,
+      permissions.userType,
       canRunForScope,
       permissions.hasAccess,
       accessibleScopes,
@@ -1440,17 +1492,44 @@ function PortalShell() {
         label?: string;
       },
     ) => {
-      if (leadsToProcess.length === 0) return;
-      const scopeId = leadsToProcess[0].scopeId;
-      const targetScope = scopes.find((s) => s.scopeId === scopeId) || scopes[0] || null;
+      if (leadsToProcess.length === 0) {
+        showToast('No matching leads available to re-audit and enrich.', 'info');
+        return;
+      }
+
+      const resolvedActiveScopeId =
+        filters.scopeId || config?.activeScopeId || accessibleScopes[0]?.scopeId || '';
+      const activeScopeLead = resolvedActiveScopeId
+        ? leadsToProcess.find((l) => l.scopeId === resolvedActiveScopeId)
+        : undefined;
+      const scopeMap = new Map(scopes.map((s) => [s.scopeId, s]));
+      const preferredLead =
+        (activeScopeLead && scopeMap.has(activeScopeLead.scopeId) ? activeScopeLead : undefined) ||
+        leadsToProcess.find((l) => scopeMap.has(l.scopeId));
+      const targetScope =
+        (preferredLead ? scopeMap.get(preferredLead.scopeId) : undefined) ||
+        (resolvedActiveScopeId ? scopeMap.get(resolvedActiveScopeId) : undefined) ||
+        null;
+
       if (!targetScope) {
         showToast('No active scope found for the selected leads.', 'error');
         return;
       }
+
       const sameScopeIds = leadsToProcess
         .filter((l) => l.scopeId === targetScope.scopeId)
         .map((l) => l.leadId);
-      if (sameScopeIds.length === 0) return;
+      if (sameScopeIds.length === 0) {
+        showToast(`No leads belong to scope "${targetScope.name}".`, 'error');
+        return;
+      }
+
+      if (sameScopeIds.length < leadsToProcess.length) {
+        showToast(
+          `Running on ${sameScopeIds.length} lead(s) in "${targetScope.name}" (multi-scope batches run one scope at a time).`,
+          'info',
+        );
+      }
 
       executePipeline({
         scope: targetScope,
@@ -1463,7 +1542,7 @@ function PortalShell() {
         useApplicableMcpConnectors: true,
       });
     },
-    [scopes, executePipeline, showToast],
+    [scopes, accessibleScopes, filters.scopeId, config?.activeScopeId, executePipeline, showToast],
   );
 
   const handleApplyScopeRemarksPlan = useCallback(
@@ -3741,7 +3820,7 @@ function PortalShell() {
               activeScopeId={activeScopeId}
               filters={filters}
               activeFilterCount={activeFilterCount}
-              canRun={canRunForScope(activeScopeId)}
+              canRun={canRunForScope(filters.scopeId || activeScopeId)}
               isPipelineRunning={isPipelineRunning}
               canDeleteLead={canDeleteLead}
               deletingLeadIds={deletingLeadIds}
@@ -3765,7 +3844,8 @@ function PortalShell() {
               filters={filters}
               activeFilterCount={activeFilterCount}
               canDownload={permissions.canDownload}
-              canRun={canRunForScope(activeScopeId)}
+              canRun={canRunForScope(filters.scopeId || activeScopeId)}
+              canRunScope={canRunForScope}
               isAdmin={permissions.isAdmin}
               canDeleteLead={canDeleteLead}
               isPipelineRunning={isPipelineRunning}

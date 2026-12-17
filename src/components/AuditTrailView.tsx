@@ -252,7 +252,6 @@ export function AuditTrailView({
             {canRun && onReAuditAndEnrichLeads && (
               <button
                 type="button"
-                disabled={isPipelineRunning || Boolean(bulkDeleteProgress)}
                 onClick={() =>
                   onReAuditAndEnrichLeads(selectedRunLeads, {
                     stageMode: 'from_stage_3_to_4',
@@ -260,7 +259,14 @@ export function AuditTrailView({
                     label: `run ${selectedSingleRunId}`,
                   })
                 }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] transition-opacity ${
+                  isPipelineRunning || Boolean(bulkDeleteProgress) ? 'opacity-70' : ''
+                }`}
+                title={
+                  isPipelineRunning
+                    ? 'Another background job is active — click to view status'
+                    : 'Re-evaluate leads from this run against updated rules and enrich qualifying leads'
+                }
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Re-Audit &amp; Enrich Run

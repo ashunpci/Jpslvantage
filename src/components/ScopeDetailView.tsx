@@ -1301,24 +1301,26 @@ export function ScopeDetailView({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={isPipelineRunning}
               onClick={() => {
                 setCriteriaChanged(false);
                 onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: true });
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#5A189A] text-white rounded-md hover:bg-[#431074] transition-opacity ${
+                isPipelineRunning ? 'opacity-70' : ''
+              }`}
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Enrich Newly Qualified
             </button>
             <button
               type="button"
-              disabled={isPipelineRunning}
               onClick={() => {
                 setCriteriaChanged(false);
                 onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: false });
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-white text-[#5A189A] rounded-md hover:bg-[#F7F2FC] disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-white text-[#5A189A] rounded-md hover:bg-[#F7F2FC] transition-opacity ${
+                isPipelineRunning ? 'opacity-70' : ''
+              }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
               Re-Audit &amp; Re-Enrich All ({scopedLeads.length})
@@ -2202,12 +2204,17 @@ export function ScopeDetailView({
               {canRun && onReAuditAndEnrichScope && scopedLeads.length > 0 && (
                 <button
                   type="button"
-                  disabled={isPipelineRunning}
                   onClick={() =>
                     onReAuditAndEnrichScope(scope, { skipAlreadyEnriched: false })
                   }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] disabled:opacity-50"
-                  title="Re-evaluate scope leads under current rules and run additional enrichment"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#5A189A]/30 bg-[#F7F2FC] text-[#5A189A] rounded-md hover:bg-[#EFE6FA] transition-opacity ${
+                    isPipelineRunning ? 'opacity-70' : ''
+                  }`}
+                  title={
+                    isPipelineRunning
+                      ? 'Another background job is active — click to view status'
+                      : 'Re-evaluate scope leads under current rules and run additional enrichment'
+                  }
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   Re-Audit &amp; Enrich ({scopedLeads.length})
@@ -2676,7 +2683,6 @@ export function ScopeDetailView({
                           <span className="text-[#D1D5DB]">·</span>
                           <button
                             type="button"
-                            disabled={isPipelineRunning || Boolean(bulkDeleteProgress)}
                             onClick={() =>
                               onReAuditAndEnrichScope(scope, {
                                 skipAlreadyEnriched: false,
@@ -2684,7 +2690,9 @@ export function ScopeDetailView({
                                 label: `run ${run.runId}`,
                               })
                             }
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#5A189A] hover:underline disabled:opacity-40"
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium text-[#5A189A] hover:underline transition-opacity ${
+                              isPipelineRunning || Boolean(bulkDeleteProgress) ? 'opacity-70' : ''
+                            }`}
                           >
                             <RefreshCw className="w-3 h-3" />
                             Re-Audit &amp; Enrich

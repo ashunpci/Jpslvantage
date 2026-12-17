@@ -26,7 +26,7 @@ import { auth } from './firebase.ts';
 import {
   applyMcpExecutionToLead,
   createPipelineRunRecord,
-  fetchLeadDossier,
+  fetchLeadCrawlPagesOnly,
   fetchPipelineRunRecord,
   logRunAuditEntry,
   persistCrawlEvidence,
@@ -348,14 +348,14 @@ function candidateFromExistingLead(lead: LeadMasterRecord): DiscoveredCandidate 
 
 async function loadStoredPagesForLead(leadId: string): Promise<CrawledPageData[]> {
   try {
-    const dossier = await fetchLeadDossier(leadId);
-    return dossier.crawlEvidence.map((ev) => ({
+    const evidence = await fetchLeadCrawlPagesOnly(leadId);
+    return evidence.slice(0, 7).map((ev) => ({
       url: ev.url,
       subpath: ev.subpath,
       httpStatus: ev.httpStatus,
       sha256Hash: ev.sha256Hash,
       pageTitle: ev.pageTitle,
-      extractedTextClean: ev.extractedTextClean,
+      extractedTextClean: (ev.extractedTextClean || '').slice(0, 12_000),
       emails: ev.emails || [],
       phones: ev.phones || [],
       currencies: ev.currencies || [],
@@ -894,6 +894,15 @@ export async function monitorAndSyncBackgroundJob(params: {
           const msg = err instanceof Error ? err.message : String(err);
           // If job was dismissed or vanished from ephemeral disk
           if (/404|not found/i.test(msg)) {
+            if (latestJob && latestJob.running) {
+              latestJob = {
+                ...latestJob,
+                running: false,
+                status: 'aborted',
+                resumable: false,
+                phaseLabel: 'Background Job Closed',
+              };
+            }
             break;
           }
           if (consecutiveErrors >= 10) {
@@ -915,6 +924,13 @@ export async function monitorAndSyncBackgroundJob(params: {
       }
 
       if (latestJob) {
+        if (latestJob.running) {
+          latestJob = {
+            ...latestJob,
+            running: false,
+            status: latestJob.status === 'completed' ? 'completed' : 'aborted',
+          };
+        }
         await syncPipelineRunCheckpointDoc(latestJob);
         if (latestJob.jobType === 'pipeline') {
           await flushRunTechLogsSafe(
@@ -930,6 +946,17 @@ export async function monitorAndSyncBackgroundJob(params: {
       }
 
       return latestJob;
+    } catch (outerErr) {
+      if (latestJob && latestJob.running) {
+        latestJob = {
+          ...latestJob,
+          running: false,
+          status: 'aborted',
+          phaseLabel: 'Stopped Monitoring',
+        };
+        params.onProgress?.(jobProgressToLiveProgress(latestJob));
+      }
+      throw outerErr;
     } finally {
       if (params.signal) {
         params.signal.removeEventListener('abort', triggerStop);
@@ -1082,6 +1109,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     (!options.uploadedCandidates || options.uploadedCandidates.length === 0);
 
   // Build initialItems for uploaded leads OR stage-level runs on existing scope leads
+  let selectedStageLeads: LeadMasterRecord[] = [];
   let initialItems:
     | Array<{
         candidate: DiscoveredCandidate;
@@ -1101,7 +1129,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     }));
   } else if (!shouldRunStage1) {
     const maxBatch = Math.min(500, Math.max(10, options.scope.maxLeadsPerRun || 100));
-    const selectedLeads = selectStageLeadsFromScope({
+    selectedStageLeads = selectStageLeadsFromScope({
       existingScopeLeads: options.existingScopeLeads || [],
       scopeId: options.scope.scopeId,
       maxBatch,
@@ -1111,15 +1139,11 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
       skipAlreadyEnriched: options.skipAlreadyEnriched,
       forceEnrichAll: options.forceEnrichAll,
     });
-
-    const needsStoredPages =
-      stageMode === 'stage_3_audit' ||
-      stageMode === 'stage_4_enrich' ||
-      stageMode === 'from_stage_3_to_4';
-    initialItems = await preloadInitialItemsWithPages(selectedLeads, needsStoredPages, 5);
   }
 
-  const initialPendingLeadIds = (initialItems || []).map((i) => i.candidate.leadId);
+  const initialPendingLeadIds =
+    initialItems?.map((i) => i.candidate.leadId) ||
+    selectedStageLeads.map((l) => l.leadId);
 
   const initialProgress: LivePipelineProgress = {
     runId,
@@ -1131,7 +1155,7 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
     jobType: 'pipeline',
     currentPhase: shouldRunStage1 ? 'STAGE_1_DISCOVER' : stageMode.toUpperCase(),
     phaseLabel: getStageModeTitle(stageMode, options.importOnly),
-    totalCandidates: initialItems?.length || 0,
+    totalCandidates: initialPendingLeadIds.length,
     processedCandidates: 0,
     discoveredCount: options.uploadedCandidates?.length || 0,
     dedupedCount: 0,
@@ -1166,44 +1190,67 @@ export async function runHarvestPipeline(options: RunPipelineOptions): Promise<s
 
   options.onProgress(initialProgress);
 
-  await createPipelineRunRecord({
-    runId,
-    ownerId: options.ownerId,
-    scopeId: options.scope.scopeId,
-    scopeName: options.scope.name,
-    triggerMode: options.triggerMode,
-    aiMode: options.scope.aiMode,
-    primaryModel: modelPolicy.defaultSystemModel,
-    stageMode,
-    currentPhase: initialProgress.currentPhase,
-    checkpointTotal: initialItems?.length || 0,
-    checkpointCompleted: 0,
-    pendingLeadIds: initialPendingLeadIds,
-  });
-
-  await safeLogAudit({
-    ownerId: options.ownerId,
-    runId,
-    scopeId: options.scope.scopeId,
-    sheetCategory: 'runOverview',
-    outcome: 'WORKED',
-    phase: 'INIT',
-    leadId: '',
-    domain: '',
-    companyName: options.scope.name,
-    badge: stageMode.toUpperCase(),
-    summary: `Started background ${getStageModeTitle(stageMode, options.importOnly)} for scope "${
-      options.scope.name
-    }" (${options.scope.aiMode}).`,
-    errorReason: '',
-    metricsText: `Trigger: ${options.triggerMode} · Applicable MCP connectors: ${
-      applicableMcpsForScope.length
-    } · Concurrency: ${options.scope.concurrency || 5}`,
-    usedFallback: false,
-    activeModel: modelPolicy.defaultSystemModel,
-  });
-
   try {
+    if (!options.uploadedCandidates?.length && !shouldRunStage1) {
+      const needsStoredPages =
+        stageMode === 'stage_3_audit' ||
+        stageMode === 'stage_4_enrich' ||
+        stageMode === 'from_stage_3_to_4';
+      if (needsStoredPages && selectedStageLeads.length > 0) {
+        options.onProgress({
+          ...initialProgress,
+          logs: [
+            {
+              id: randomId('log'),
+              timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+              phase: 'INIT',
+              status: 'info',
+              message: `Loading saved website evidence for ${selectedStageLeads.length} lead(s)...`,
+            },
+            ...initialProgress.logs,
+          ],
+        });
+      }
+      initialItems = await preloadInitialItemsWithPages(selectedStageLeads, needsStoredPages, 8);
+    }
+
+    await createPipelineRunRecord({
+      runId,
+      ownerId: options.ownerId,
+      scopeId: options.scope.scopeId,
+      scopeName: options.scope.name,
+      triggerMode: options.triggerMode,
+      aiMode: options.scope.aiMode,
+      primaryModel: modelPolicy.defaultSystemModel,
+      stageMode,
+      currentPhase: initialProgress.currentPhase,
+      checkpointTotal: initialItems?.length || 0,
+      checkpointCompleted: 0,
+      pendingLeadIds: initialPendingLeadIds,
+    });
+
+    await safeLogAudit({
+      ownerId: options.ownerId,
+      runId,
+      scopeId: options.scope.scopeId,
+      sheetCategory: 'runOverview',
+      outcome: 'WORKED',
+      phase: 'INIT',
+      leadId: '',
+      domain: '',
+      companyName: options.scope.name,
+      badge: stageMode.toUpperCase(),
+      summary: `Started background ${getStageModeTitle(stageMode, options.importOnly)} for scope "${
+        options.scope.name
+      }" (${options.scope.aiMode}).`,
+      errorReason: '',
+      metricsText: `Trigger: ${options.triggerMode} · Applicable MCP connectors: ${
+        applicableMcpsForScope.length
+      } · Concurrency: ${options.scope.concurrency || 5}`,
+      usedFallback: false,
+      activeModel: modelPolicy.defaultSystemModel,
+    });
+
     const idToken = await getRequiredIdToken();
     const startResp = await apiStartBackgroundJob({
       idToken,
